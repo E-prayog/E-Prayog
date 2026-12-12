@@ -1,974 +1,328 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { RotateCcw, Plus, Trash2, ToggleLeft, ToggleRight, Sparkles, Sliders } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Gauge, Ruler, Zap } from 'lucide-react';
+import {
+  LabShell, Panel, LabButton, ObservationTable, ResultBanner, ReadoutGrid, Readout, LAB_COLORS,
+  LabDefs, useSvgPoint, AssemblyLayer, useAssembly, SetupChecklist, LabWall, LabTable, type ShelfItem,
+  WiringLayer, useWiring, seriesLoop, AnalogMeter, meterPosts, PlugKey, plugKeyPosts, seeded, type Terminal,
+} from '../labkit';
+import {
+  GALVO_DIVS, NULL_DIV, useJockeyTap, CellShape, cellPosts, JockeyShape, ScaleMagnifier, ReadingField, parseReading, mean,
+} from './physics/circuitBench';
+import {
+  POT, PotBoard, Rheostat, rheoPosts, rheoR, RHEO_MAX, TwoWayKey, twoWayPosts, type TwoWay, lToPoint, pointToL, clamp, wireY,
+} from './physics/potentiometerParts';
 
-type PotentiometerMode = 'compareEmf' | 'internalResistance';
+/* ── Physics model ────────────────────────────────────────────────────────────
+ * Primary: accumulator E₀ = 2.02 V (r₀ = 0.05 Ω) → key K₁ → rheostat Rh → wire A…B.
+ *   Wire: 1000 cm, ρ = 0.010 Ω/cm, plus an end resistance α (equivalent cm) at A.
+ *   I = E₀ / (R_wire + Rh + r₀);  potential drop A → J = I·ρ·(l + α).
+ * Secondary: cell + to A, − via the two-way key and galvanometer to the jockey.
+ *   Thevenin at A–J: V = I·ρ·(l+α), R_th = R_AJ ∥ (rest of primary loop).
+ *   I_g = (E − V) / (R_th + G + r_cell).  Balance: E = I·ρ·(l + α) ⇒ E₁/E₂ ≈ l₁/l₂.
+ * If I·R_wire < E (rheostat too high, or K₁ open) there is NO balance point and the
+ * galvanometer deflects to the same side at both ends of the wire.
+ */
+const E0 = 2.02, R0 = 0.05;
+const RHO = 0.010, WIRE_CM = 1000;
+const G_RES = 50, FOM = 4e-6; // ≈0.8 div per mm near balance
+const L_TOL = 0.25;           // cm
+const MIN_ROWS = 3;
 
-interface PotentiometerObservation {
-  srNo: number;
-  mode: string;
-  driverEMF: number; // V
-  cell1LengthCm: number; // l1 (cm)
-  cell2LengthCm?: number; // l2 (cm)
-  shuntR?: number; // Ohm
-  calculatedRatioOrR: string;
-  status: string;
-}
+interface Row { rh: number; l1?: number; l2?: number }
+const STEPS = ['Set up apparatus', 'Wire primary & secondary', 'Close K₁, set Rh', 'Balance E₁', 'Balance E₂', `Repeat (${MIN_ROWS} Rh values)`, 'E₁/E₂'];
+
+const { W, H } = POT;
+
+/* ── Shelf ────────────────────────────────────────────────────────────────── */
+const cellIcon = (fill: string) => <g><rect x={-15} y={-16} width={30} height={30} rx={4} fill={fill} stroke="#0F172A" strokeOpacity={0.4} /><rect x={-11} y={-22} width={6} height={6} fill="#B45309" /><rect x={5} y={-22} width={6} height={6} fill="#B45309" /></g>;
+const ITEMS: ShelfItem[] = [
+  { id: 'board', name: 'Potentiometer', slot: POT.BOARD,
+    icon: <g><rect x={-30} y={-18} width={60} height={36} fill="#E9D8C4" stroke="#A16207" />{[0, 1, 2, 3, 4].map(i => <line key={i} x1={-26} x2={26} y1={-12 + i * 6} y2={-12 + i * 6} stroke="#64748B" />)}</g>,
+    hint: 'The potentiometer board lies in the middle of the table.' },
+  { id: 'driver', name: 'Accumulator (2 V)', slot: { x: POT.DRIVER.x - 36, y: POT.DRIVER.y - 72, w: 72, h: 74 },
+    icon: cellIcon('#1F2937'), hint: 'The driver accumulator goes at the back left — it powers the primary circuit.' },
+  { id: 'k1', name: 'Plug key K₁', slot: { x: POT.K1.x - 40, y: POT.K1.y - 40, w: 80, h: 70 },
+    icon: <g><rect x={-24} y={-4} width={48} height={14} rx={2} fill="#3F2A1D" /><rect x={-5} y={-16} width={10} height={14} fill="#111827" /></g>,
+    hint: 'K₁ belongs in the primary circuit, next to the accumulator.' },
+  { id: 'rheo', name: 'Rheostat', slot: { x: POT.RHEO.x0, y: POT.RHEO.y - 26, w: POT.RHEO.x1 - POT.RHEO.x0, h: 76 },
+    icon: <g><rect x={-30} y={-8} width={60} height={16} rx={8} fill="#D6D3D1" /><rect x={-30} y={8} width={60} height={6} fill="#334E68" /><rect x={-4} y={-16} width={8} height={8} fill="#1F2937" /></g>,
+    hint: 'The rheostat sits at the back, in series with the primary circuit.' },
+  { id: 'e1', name: 'Leclanché cell E₁', slot: { x: POT.E1.x - 34, y: POT.E1.y - 72, w: 68, h: 74 },
+    icon: cellIcon('#E7E5E4'), hint: 'The two cells to compare sit in front of the board, on the left.' },
+  { id: 'e2', name: 'Daniell cell E₂', slot: { x: POT.E2.x - 34, y: POT.E2.y - 72, w: 68, h: 74 },
+    icon: cellIcon('#9A3412'), hint: 'The two cells to compare sit in front of the board, on the left.' },
+  { id: 'k2', name: 'Two-way key', slot: { x: POT.K2.x - 60, y: POT.K2.y - 40, w: 120, h: 80 },
+    icon: <g><rect x={-28} y={-4} width={56} height={14} rx={2} fill="#3F2A1D" /><rect x={-16} y={-16} width={8} height={12} fill="#111827" /><rect x={8} y={-16} width={8} height={12} fill="#111827" /></g>,
+    hint: 'The two-way key selects which cell is in the secondary circuit — place it in front of the board.' },
+  { id: 'galvo', name: 'Galvanometer', slot: { x: POT.GALVO.x - 66, y: POT.GALVO.y - 56, w: 132, h: 112 },
+    icon: <g><rect x={-22} y={-18} width={44} height={36} rx={5} fill="#1F2937" /><rect x={-17} y={-13} width={34} height={18} rx={3} fill="#FFFBEB" /><line x1={0} y1={4} x2={0} y2={-10} stroke="#B91C1C" /></g>,
+    hint: 'Place the galvanometer in front of the board, near the jockey.' },
+  { id: 'jockey', name: 'Jockey', requires: ['board'], slot: { x: POT.X0 + 280, y: wireY(0) - 50, w: 60, h: 56 },
+    icon: <g><path d="M0 18 l-4 -8 h8 Z" fill="#CA8A04" /><rect x={-5} y={-16} width={10} height={26} rx={3} fill="#1F2937" /></g>,
+    hint: 'Rest the jockey on the potentiometer wire.' },
+];
+const ITEM_IDS = ITEMS.map(i => i.id);
+
+/* ── Component ────────────────────────────────────────────────────────────── */
 
 export const PotentiometerLab: React.FC = () => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const toSvg = useSvgPoint(svgRef);
+  const kit = useAssembly(ITEM_IDS);
+  const wiring = useWiring();
+  const { contact, tap, press } = useJockeyTap();
+  const [seed] = useState(() => Math.floor(Math.random() * 1e9));
+  const cells = useMemo(() => {
+    const r = seeded(seed);
+    return { E1: 1.45 + (r() - 0.5) * 0.06, r1: 1.2, E2: 1.09 + (r() - 0.5) * 0.02, r2: 2.0, alpha: 0.2 + r() * 0.5 };
+  }, [seed]);
 
-  // Experiment mode: 'compareEmf' or 'internalResistance'
-  const [mode, setMode] = useState<PotentiometerMode>('compareEmf');
+  const [k1, setK1] = useState(false);
+  const [k2, setK2] = useState<TwoWay>(0);
+  const [frac, setFrac] = useState(0.5);
+  const [l, setL] = useState(50);
+  const [lInput, setLInput] = useState('');
+  const [rows, setRows] = useState<Row[]>([]);
+  const [msg, setMsg] = useState('');
+  const jDrag = useRef<{ moved: boolean } | null>(null);
+  const rDrag = useRef(false);
 
-  // Primary Circuit parameters
-  const [driverEMF, setDriverEMF] = useState<number>(4.0); // V (2V to 6V)
-  const [rheostatResistance, setRheostatResistance] = useState<number>(15); // Ohms (5 to 50 Ohms)
-  
-  // Secondary Circuit parameters
-  // Cell 1: Leclanché Cell (E1 = 1.45V)
-  const e1 = 1.45;
-  // Cell 2: Daniel Cell (E2 = 1.08V)
-  const e2 = 1.08;
-  const [activeCell, setActiveCell] = useState<'cell1' | 'cell2'>('cell1');
-  const [shuntR, setShuntR] = useState<number>(5); // Shunt resistance for internal resistance mode
-  const [cellInternalR, setCellInternalR] = useState<number>(1.5); // True internal resistance r of cell
+  const placed = kit.done;
+  const Rh = Math.round(rheoR(frac) * 10) / 10;
 
-  // 4-wire Potentiometer total wire length = 400 cm (4 segments of 100 cm each)
-  const wireResistancePerCm = 0.05; // 5 Ohms per 100 cm (20 Ohms total for 400 cm)
-  const totalWireR = 400 * wireResistancePerCm; // 20 Ohms
-  
-  // Total primary circuit current I = Driver / (R_wire + R_rheostat)
-  const primaryCurrent = driverEMF / (totalWireR + rheostatResistance);
-  // Total voltage across potentiometer wire = I * R_wire
-  const vWireTotal = primaryCurrent * totalWireR;
-  // Potential gradient k = V_wire / 400 (V/cm)
-  const potentialGradient = vWireTotal / 400; // V/cm
+  /* Terminals */
+  const dp = cellPosts(POT.DRIVER.x, POT.DRIVER.y), k1p = plugKeyPosts(POT.K1.x, POT.K1.y), rp = rheoPosts();
+  const e1p = cellPosts(POT.E1.x, POT.E1.y), e2p = cellPosts(POT.E2.x, POT.E2.y), k2p = twoWayPosts(POT.K2.x, POT.K2.y);
+  const gp = meterPosts(POT.GALVO.x, POT.GALVO.y);
+  const jp = lToPoint(l);
+  const terminals: Terminal[] = [
+    { id: 'A', x: POT.X0 - 18, y: wireY(0), label: 'A', hidden: !kit.placed.board },
+    { id: 'B', x: POT.X0 - 18, y: wireY(9), label: 'B', hidden: !kit.placed.board },
+    { id: 'D+', ...dp.plus, label: '+', polarity: '+', hidden: !kit.placed.driver },
+    { id: 'D-', ...dp.minus, label: '−', polarity: '-', hidden: !kit.placed.driver },
+    { id: 'K1a', ...k1p.a, hidden: !kit.placed.k1 },
+    { id: 'K1b', ...k1p.b, hidden: !kit.placed.k1 },
+    { id: 'Rh1', ...rp.end, hidden: !kit.placed.rheo },
+    { id: 'Rh2', ...rp.slide, hidden: !kit.placed.rheo },
+    { id: 'E1+', ...e1p.plus, label: '+', polarity: '+', hidden: !kit.placed.e1 },
+    { id: 'E1-', ...e1p.minus, label: '−', polarity: '-', hidden: !kit.placed.e1 },
+    { id: 'E2+', ...e2p.plus, label: '+', polarity: '+', hidden: !kit.placed.e2 },
+    { id: 'E2-', ...e2p.minus, label: '−', polarity: '-', hidden: !kit.placed.e2 },
+    { id: 'T1', ...k2p.t1, label: '1', hidden: !kit.placed.k2 },
+    { id: 'TC', ...k2p.tc, label: 'C', hidden: !kit.placed.k2 },
+    { id: 'T2', ...k2p.t2, label: '2', hidden: !kit.placed.k2 },
+    { id: 'G-', ...gp.minus, hidden: !kit.placed.galvo },
+    { id: 'G+', ...gp.plus, hidden: !kit.placed.galvo },
+    { id: 'J', x: jp.x, y: jp.y - 44 - (contact ? 0 : 6), label: 'J', hidden: !kit.placed.jockey },
+  ];
 
-  // Jockey position in cm (0 to 400 cm across 4 wires)
-  const [jockeyPosCm, setJockeyPosCm] = useState<number>(120.0);
-  const [isJockeyPressed, setIsJockeyPressed] = useState<boolean>(true);
-  const [observationTable, setObservationTable] = useState<PotentiometerObservation[]>([]);
+  /* Circuit check — returns which outer terminal of the two-way key carries E₁. */
+  const circuit = useMemo((): { ok: boolean; why: string; e1Gap: 1 | 2 } => {
+    const f = wiring.find, same = wiring.same;
+    const fail = (why: string) => ({ ok: false, why, e1Gap: 1 as const });
+    if (wiring.wires.length === 0) return fail('Start with the primary circuit: accumulator + → A, B → rheostat → K₁ → accumulator −.');
+    if (same('A', 'B')) return fail('A and B are joined directly — that shorts the potentiometer wire.');
+    for (const c of ['D', 'E1', 'E2']) if (same(`${c}+`, `${c}-`)) return fail('A cell is short-circuited (+ joined to −). Remove that wire.');
+    // seriesLoop walks parts[0] from a to b, then on round the loop: with a = −, b = + the walk follows
+    // conventional current, so 'forward' on the wire means current flows A → B.
+    const loop = seriesLoop(f, [{ id: 'drv', a: 'D-', b: 'D+' }, { id: 'k1', a: 'K1a', b: 'K1b' }, { id: 'rh', a: 'Rh1', b: 'Rh2' }, { id: 'wire', a: 'A', b: 'B' }]);
+    if (!loop) return fail('Primary circuit: accumulator, K₁, rheostat (one end + slider terminal) and the wire A–B must form one closed loop.');
+    if (!loop.find(p => p.id === 'wire')?.forward) return fail('Primary polarity: the accumulator + must reach end A (the zero end), so the potential falls from A to B.');
+    if (same('E1-', 'A') || same('E2-', 'A')) return fail('The POSITIVE terminals of E₁ and E₂ must go to A — the same point as the driver’s positive. Otherwise no balance point is possible.');
+    if (!same('E1+', 'A') || !same('E2+', 'A')) return fail('Join the + terminals of both cells E₁ and E₂ to terminal A.');
+    const e1Gap = same('E1-', 'T1') ? 1 : same('E1-', 'T2') ? 2 : 0;
+    const e2Gap = same('E2-', 'T1') ? 1 : same('E2-', 'T2') ? 2 : 0;
+    if (!e1Gap || !e2Gap || e1Gap === e2Gap) return fail('Join E₁ − to terminal 1 of the two-way key and E₂ − to terminal 2.');
+    const gOther = same('G-', 'TC') ? 'G+' : same('G+', 'TC') ? 'G-' : null;
+    if (!gOther) return fail('Join the common terminal C of the two-way key to the galvanometer.');
+    if (!same(gOther, 'J')) return fail('Join the other galvanometer terminal to the jockey J.');
+    const prim = ['D+', 'D-', 'K1a', 'K1b', 'Rh1', 'Rh2', 'A', 'B'].map(f);
+    if (['E1-', 'E2-', 'TC', 'J'].some(t => prim.includes(f(t)))) return fail('The secondary circuit may meet the primary only at A (and through the jockey on the wire).');
+    return { ok: true, why: '', e1Gap: e1Gap as 1 | 2 };
+  }, [wiring]);
+  const ready = placed && circuit.ok;
+  const activeCell: 0 | 1 | 2 = k2 === 0 ? 0 : k2 === circuit.e1Gap ? 1 : 2;
 
-  const isDraggingJockey = useRef(false);
-  const animFrameRef = useRef<number>(0);
-  const timeRef = useRef<number>(0);
+  /* Electrical solve */
+  const Rwire = RHO * (WIRE_CM + cells.alpha);
+  const Iprim = k1 ? E0 / (Rwire + Rh + R0) : 0;
+  const Vwire = Iprim * RHO * WIRE_CM;
+  const igAt = (x: number): number => {
+    if (activeCell === 0) return 0;
+    const E = activeCell === 1 ? cells.E1 : cells.E2, rc = activeCell === 1 ? cells.r1 : cells.r2;
+    const Ra = RHO * (x + cells.alpha);
+    const Rth = k1 ? (Ra * (Rwire - Ra + Rh + R0)) / (Rwire + Rh + R0) : Ra;
+    return (E - Iprim * Ra) / (Rth + G_RES + rc);
+  };
+  const live = ready && contact && activeCell !== 0;
+  const defl = live ? igAt(l) / FOM : 0;
+  const isNullAt = (x: number): boolean => {
+    const d0 = Math.abs(igAt(x));
+    return activeCell !== 0 && d0 / FOM < NULL_DIV * 2 && d0 <= Math.abs(igAt(x - 0.1)) && d0 <= Math.abs(igAt(x + 0.1));
+  };
+  const Eactive = activeCell === 1 ? cells.E1 : activeCell === 2 ? cells.E2 : 0;
+  const noBalance = activeCell !== 0 && Vwire < Eactive;
 
-  // Calculate Theoretical Balance Lengths:
-  // For Compare EMF: l1 = E1 / k, l2 = E2 / k
-  const theoreticalL1 = Math.min(399, e1 / potentialGradient);
-  const theoreticalL2 = Math.min(399, e2 / potentialGradient);
-
-  // For Internal Resistance:
-  // Open circuit balance length l1 = E1 / k
-  // Closed circuit terminal voltage V = E1 * (R / (R + r))
-  // Closed circuit balance length l2 = V / k
-  const terminalVoltage = (e1 * shuntR) / (shuntR + cellInternalR);
-  const theoreticalClosedL = Math.min(399, terminalVoltage / potentialGradient);
-
-  // Active target voltage and target length based on mode and settings
-  let targetEMF = e1;
-  let theoreticalBalanceCm = theoreticalL1;
-
-  if (mode === 'compareEmf') {
-    if (activeCell === 'cell2') {
-      targetEMF = e2;
-      theoreticalBalanceCm = theoreticalL2;
-    } else {
-      targetEMF = e1;
-      theoreticalBalanceCm = theoreticalL1;
-    }
-  } else {
-    // Internal Resistance mode: activeCell determines open circuit vs closed circuit
-    if (activeCell === 'cell2') {
-      // Shunted / Closed circuit
-      targetEMF = terminalVoltage;
-      theoreticalBalanceCm = theoreticalClosedL;
-    } else {
-      // Open circuit (l1)
-      targetEMF = e1;
-      theoreticalBalanceCm = theoreticalL1;
-    }
-  }
-
-  // Jockey tapped wire voltage: V(jockey) = k * jockeyPosCm
-  const jockeyVoltage = potentialGradient * jockeyPosCm;
-  // Difference voltage across galvanometer: deltaV = V(jockey) - targetEMF
-  const deltaV = jockeyVoltage - targetEMF;
-
-  // Galvanometer deflection in degrees (-35 to +35)
-  const lengthDiff = jockeyPosCm - theoreticalBalanceCm;
-  const rawDeflection = isJockeyPressed
-    ? Math.max(-35, Math.min(35, lengthDiff * 1.5))
-    : 0;
-
-  const isNullBalance = isJockeyPressed && Math.abs(lengthDiff) < 0.6;
-
-  // Add observation record
-  const addObservation = () => {
-    let ratioOrR = '';
-    if (mode === 'compareEmf') {
-      const ratio = (theoreticalL1 / theoreticalL2).toFixed(3);
-      ratioOrR = `E1/E2 = ${ratio} (True: ${(e1 / e2).toFixed(3)})`;
-    } else {
-      const calcR = (shuntR * (theoreticalL1 - theoreticalClosedL) / theoreticalClosedL).toFixed(2);
-      ratioOrR = `r = ${calcR} Ω (True: ${cellInternalR} Ω)`;
-    }
-
-    const newRecord: PotentiometerObservation = {
-      srNo: observationTable.length + 1,
-      mode: mode === 'compareEmf' ? 'EMF Comparison' : 'Internal Resistance',
-      driverEMF,
-      cell1LengthCm: parseFloat(theoreticalL1.toFixed(1)),
-      cell2LengthCm: mode === 'compareEmf' ? parseFloat(theoreticalL2.toFixed(1)) : parseFloat(theoreticalClosedL.toFixed(1)),
-      shuntR: mode === 'internalResistance' ? shuntR : undefined,
-      calculatedRatioOrR: ratioOrR,
-      status: isNullBalance ? '🎯 Null Balance' : 'Recorded'
-    };
-
-    setObservationTable([...observationTable, newRecord]);
+  /* Jockey: drag to slide (lifted), click to tap */
+  const onJDown = (e: React.PointerEvent<SVGGElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    jDrag.current = { moved: false };
+    press(false);
+  };
+  const onJMove = (e: React.PointerEvent<SVGGElement>) => {
+    if (!jDrag.current) return;
+    const nl = pointToL(toSvg(e.clientX, e.clientY));
+    if (Math.abs(nl - l) >= 0.1) { jDrag.current.moved = true; setL(nl); }
+  };
+  const onJUp = () => { const d = jDrag.current; jDrag.current = null; if (d && !d.moved) doTap(); };
+  const doTap = () => {
+    if (!ready) { setMsg(placed ? circuit.why : 'Finish setting up the apparatus first.'); return; }
+    if (activeCell === 0) setMsg('Insert a plug in the two-way key to bring E₁ or E₂ into the circuit.');
+    else if (!k1) setMsg('K₁ is open: no current in the wire, so the galvanometer deflects the same way everywhere. Insert the plug in K₁.');
+    else setMsg('');
+    tap();
+  };
+  const nudge = (d: number) => setL(v => clamp(Math.round((v + d) * 10) / 10, 0.5, 999.5));
+  const onJKey = (e: React.KeyboardEvent<SVGGElement>) => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); nudge(e.shiftKey ? -10 : -0.1); }
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); nudge(e.shiftKey ? 10 : 0.1); }
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); doTap(); }
   };
 
-  // Canvas render loop
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    let animId: number;
-
-    const render = () => {
-      timeRef.current += 0.04;
-      const t = timeRef.current;
-
-      const width = canvas.width;
-      const height = canvas.height;
-
-      // Clear & Background
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, width, height);
-
-      // Lab dot grid
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.035)';
-      const dotSpacing = 24;
-      for (let x = 0; x < width; x += dotSpacing) {
-        for (let y = 0; y < height; y += dotSpacing) {
-          ctx.beginPath();
-          ctx.arc(x, y, 1, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-
-      // Bench gradient
-      const benchGrad = ctx.createLinearGradient(0, 0, 0, height);
-      benchGrad.addColorStop(0, 'rgba(248, 250, 252, 0.6)');
-      benchGrad.addColorStop(1, 'rgba(241, 245, 249, 0.9)');
-      ctx.fillStyle = benchGrad;
-      ctx.fillRect(0, 0, width, height);
-
-      // 4-Wire Potentiometer Board Geometry
-      const boardLeft = 60;
-      const boardRight = width - 60;
-      const boardW = boardRight - boardLeft;
-      const boardTop = 135;
-      const boardH = 155;
-
-      // 1. Wooden Potentiometer Board
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.18)';
-      ctx.shadowBlur = 14;
-      ctx.shadowOffsetY = 8;
-
-      const woodGrad = ctx.createLinearGradient(boardLeft, boardTop, boardLeft, boardTop + boardH);
-      woodGrad.addColorStop(0, '#B45309');
-      woodGrad.addColorStop(0.2, '#D97706');
-      woodGrad.addColorStop(0.5, '#92400E');
-      woodGrad.addColorStop(0.8, '#78350F');
-      woodGrad.addColorStop(1, '#451A03');
-      ctx.fillStyle = woodGrad;
-      ctx.beginPath();
-      ctx.roundRect(boardLeft, boardTop, boardW, boardH, 10);
-      ctx.fill();
-      ctx.restore();
-
-      // Wood border inlay
-      ctx.strokeStyle = '#FDE68A';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      // Wood grain lines
-      ctx.strokeStyle = 'rgba(120, 53, 15, 0.2)';
-      ctx.lineWidth = 0.8;
-      for (let i = 1; i <= 7; i++) {
-        const yg = boardTop + (boardH / 8) * i;
-        ctx.beginPath();
-        ctx.moveTo(boardLeft + 10, yg);
-        ctx.bezierCurveTo(
-          boardLeft + boardW * 0.3, yg + 2,
-          boardLeft + boardW * 0.7, yg - 2,
-          boardRight - 10, yg
-        );
-        ctx.stroke();
-      }
-
-      // 2. 4 Constantan/Manganin Wire Segments (100cm each = 400cm total)
-      const scaleStartPx = boardLeft + 50;
-      const scaleEndPx = boardRight - 50;
-      const scaleLenPx = scaleEndPx - scaleStartPx;
-
-      const wireYPositions = [
-        boardTop + 28,
-        boardTop + 58,
-        boardTop + 88,
-        boardTop + 118
-      ];
-
-      // Copper Connecting Strips connecting the 4 wires in series
-      const drawCopperBridge = (x1: number, y1: number, y2: number) => {
-        const cGrad = ctx.createLinearGradient(x1 - 8, y1, x1 + 8, y1);
-        cGrad.addColorStop(0, '#FEF08A');
-        cGrad.addColorStop(0.4, '#F59E0B');
-        cGrad.addColorStop(1, '#B45309');
-        ctx.fillStyle = cGrad;
-        ctx.beginPath();
-        ctx.roundRect(x1 - 7, y1 - 4, 14, y2 - y1 + 8, 3);
-        ctx.fill();
-        ctx.strokeStyle = '#78350F';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      };
-
-      // Right strip connecting Wire 1 and Wire 2
-      drawCopperBridge(scaleEndPx + 15, wireYPositions[0], wireYPositions[1]);
-      // Left strip connecting Wire 2 and Wire 3
-      drawCopperBridge(scaleStartPx - 15, wireYPositions[1], wireYPositions[2]);
-      // Right strip connecting Wire 3 and Wire 4
-      drawCopperBridge(scaleEndPx + 15, wireYPositions[2], wireYPositions[3]);
-
-      // Millimeter Scale Ruler along the board
-      const rulerY = boardTop + 134;
-      ctx.fillStyle = '#FEF3C7';
-      ctx.fillRect(scaleStartPx, rulerY, scaleLenPx, 14);
-      ctx.strokeStyle = '#D97706';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(scaleStartPx, rulerY, scaleLenPx, 14);
-
-      ctx.fillStyle = '#0F172A';
-      ctx.font = '7px monospace';
-      ctx.textAlign = 'center';
-
-      for (let cm = 0; cm <= 100; cm += 5) {
-        const rx = scaleStartPx + (cm / 100) * scaleLenPx;
-        const isTen = cm % 10 === 0;
-        const markH = isTen ? 8 : 4;
-
-        ctx.strokeStyle = '#0F172A';
-        ctx.lineWidth = isTen ? 1 : 0.6;
-        ctx.beginPath();
-        ctx.moveTo(rx, rulerY);
-        ctx.lineTo(rx, rulerY + markH);
-        ctx.stroke();
-
-        if (isTen) {
-          ctx.fillText(`${cm}`, rx, rulerY + 11);
-        }
-      }
-
-      // Draw the 4 Stretched Wires
-      wireYPositions.forEach((wy, idx) => {
-        ctx.save();
-        ctx.strokeStyle = '#D97706';
-        ctx.lineWidth = 2.2;
-        ctx.shadowColor = 'rgba(217, 119, 6, 0.3)';
-        ctx.shadowBlur = 2;
-        ctx.beginPath();
-        ctx.moveTo(scaleStartPx - 15, wy);
-        ctx.lineTo(scaleEndPx + 15, wy);
-        ctx.stroke();
-        ctx.restore();
-
-        // Wire range label (e.g. 0-100cm, 100-200cm, 200-300cm, 300-400cm)
-        ctx.fillStyle = 'rgba(255,255,255,0.75)';
-        ctx.font = 'bold 8px monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(`Wire ${idx + 1} (${idx * 100} - ${(idx + 1) * 100} cm)`, boardLeft + 8, wy + 3);
-      });
-
-      // 3. Locate Jockey on the corresponding wire segment
-      // Segment 0: 0-100cm (left to right)
-      // Segment 1: 100-200cm (right to left)
-      // Segment 2: 200-300cm (left to right)
-      // Segment 3: 300-400cm (right to left)
-      const segIdx = Math.min(3, Math.floor(jockeyPosCm / 100));
-      const segRemCm = jockeyPosCm - segIdx * 100;
-      const isEvenSeg = segIdx % 2 === 0;
-
-      const jockeyFrac = isEvenSeg ? segRemCm / 100 : 1 - segRemCm / 100;
-      const jockeyPx = scaleStartPx + jockeyFrac * scaleLenPx;
-      const jockeyWireY = wireYPositions[segIdx];
-
-      // 4. Primary Driver Circuit (Top Left)
-      const primaryX = 130;
-      const primaryY = 60;
-
-      // Battery Accumulator
-      ctx.save();
-      ctx.fillStyle = '#334155';
-      ctx.beginPath();
-      ctx.roundRect(primaryX - 45, primaryY - 25, 90, 48, 6);
-      ctx.fill();
-      ctx.fillStyle = '#38BDF8';
-      ctx.font = 'bold 10px monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(`ACCUMULATOR`, primaryX, primaryY - 8);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillText(`V = ${driverEMF.toFixed(1)} V`, primaryX, primaryY + 10);
-      ctx.restore();
-
-      // Rheostat
-      const rheoX = 320;
-      ctx.save();
-      ctx.fillStyle = '#475569';
-      ctx.beginPath();
-      ctx.roundRect(rheoX - 40, primaryY - 20, 80, 40, 5);
-      ctx.fill();
-      ctx.fillStyle = '#FDE047';
-      ctx.font = 'bold 9px system-ui';
-      ctx.textAlign = 'center';
-      ctx.fillText(`RHEOSTAT (Rh)`, rheoX, primaryY - 4);
-      ctx.fillStyle = '#E2E8F0';
-      ctx.font = '9px monospace';
-      ctx.fillText(`${rheostatResistance} Ω`, rheoX, primaryY + 12);
-      ctx.restore();
-
-      // Connecting wires for Primary Circuit
-      ctx.strokeStyle = '#EF4444';
-      ctx.lineWidth = 2.5;
-      // Battery(+) to Wire 1 start (A)
-      ctx.beginPath();
-      ctx.moveTo(primaryX - 35, primaryY + 23);
-      ctx.lineTo(scaleStartPx - 15, wireYPositions[0]);
-      ctx.stroke();
-
-      // Battery(-) to Rheostat
-      ctx.beginPath();
-      ctx.moveTo(primaryX + 35, primaryY);
-      ctx.lineTo(rheoX - 40, primaryY);
-      ctx.stroke();
-
-      // Rheostat to Wire 4 end (B)
-      ctx.strokeStyle = '#0F172A';
-      ctx.beginPath();
-      ctx.moveTo(rheoX + 40, primaryY);
-      ctx.lineTo(scaleStartPx - 15, wireYPositions[3]);
-      ctx.stroke();
-
-      // 5. Sensitive Center-Zero Galvanometer (Top Right)
-      const galvX = width - 150;
-      const galvY = 60;
-      const galvR = 34;
-
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.18)';
-      ctx.shadowBlur = 10;
-      ctx.shadowOffsetY = 4;
-      ctx.fillStyle = '#1E293B';
-      ctx.beginPath();
-      ctx.arc(galvX, galvY, galvR, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#64748B';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.restore();
-
-      // Galvanometer Dial Face
-      ctx.fillStyle = '#F8FAFC';
-      ctx.beginPath();
-      ctx.arc(galvX, galvY, galvR - 4, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Scale Arc (-30 to +30)
-      ctx.strokeStyle = '#0F172A';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(galvX, galvY + 12, 28, -Math.PI * 0.72, -Math.PI * 0.28);
-      ctx.stroke();
-
-      // Needle ticks
-      for (let gTick = -30; gTick <= 30; gTick += 10) {
-        const rad = (-90 + gTick * 1.2) * (Math.PI / 180);
-        const tx1 = galvX + Math.cos(rad) * 28;
-        const ty1 = galvY + 12 + Math.sin(rad) * 28;
-        const tx2 = galvX + Math.cos(rad) * 22;
-        const ty2 = galvY + 12 + Math.sin(rad) * 22;
-        ctx.beginPath();
-        ctx.moveTo(tx1, ty1);
-        ctx.lineTo(tx2, ty2);
-        ctx.stroke();
-      }
-
-      ctx.fillStyle = '#0F172A';
-      ctx.font = 'bold 7px system-ui';
-      ctx.textAlign = 'center';
-      ctx.fillText('0', galvX, galvY - 14);
-      ctx.fillText('30', galvX - 18, galvY - 8);
-      ctx.fillText('30', galvX + 18, galvY - 8);
-      ctx.fillStyle = '#0EA5E9';
-      ctx.font = 'bold 8px system-ui';
-      ctx.fillText('GALVANOMETER', galvX, galvY + 22);
-
-      // Deflecting Needle
-      const jitter = isJockeyPressed && !isNullBalance ? Math.sin(t * 22) * 0.35 : 0;
-      const needleAngleDeg = -90 + (rawDeflection + jitter) * 1.2;
-      const needleAngleRad = needleAngleDeg * (Math.PI / 180);
-
-      ctx.strokeStyle = isNullBalance ? '#10B981' : '#EF4444';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(galvX, galvY + 12);
-      ctx.lineTo(galvX + Math.cos(needleAngleRad) * 26, galvY + 12 + Math.sin(needleAngleRad) * 26);
-      ctx.stroke();
-
-      ctx.fillStyle = '#0F172A';
-      ctx.beginPath();
-      ctx.arc(galvX, galvY + 12, 3, 0, Math.PI * 2);
-      ctx.fill();
-
-      // 6. Secondary Circuit Cells (Center Top)
-      const secX = width / 2 - 20;
-      const secY = 60;
-
-      // Cell Box
-      ctx.save();
-      ctx.fillStyle = '#0F172A';
-      ctx.beginPath();
-      ctx.roundRect(secX - 65, secY - 24, 130, 48, 6);
-      ctx.fill();
-      ctx.restore();
-
-      ctx.fillStyle = activeCell === 'cell1' ? '#38BDF8' : '#F59E0B';
-      ctx.font = 'bold 10px system-ui';
-      ctx.textAlign = 'center';
-
-      if (mode === 'compareEmf') {
-        ctx.fillText(activeCell === 'cell1' ? 'Leclanché Cell (E₁)' : 'Daniel Cell (E₂)', secX, secY - 6);
-        ctx.fillStyle = '#FFFFFF';
-        ctx.font = 'bold 11px monospace';
-        ctx.fillText(activeCell === 'cell1' ? 'E₁ = 1.45 V' : 'E₂ = 1.08 V', secX, secY + 12);
-      } else {
-        ctx.fillText('Test Cell with Shunt R', secX, secY - 6);
-        ctx.fillStyle = '#FFFFFF';
-        ctx.font = 'bold 10px monospace';
-        ctx.fillText(activeCell === 'cell1' ? 'Open Circuit (l₁)' : `Closed R = ${shuntR}Ω (l₂)`, secX, secY + 12);
-      }
-
-      // Connecting wire from Secondary Cell to Galvanometer
-      ctx.strokeStyle = '#2563EB';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(secX + 65, secY);
-      ctx.lineTo(galvX - galvR, galvY);
-      ctx.stroke();
-
-      // Connecting wire from Galvanometer to Jockey
-      ctx.strokeStyle = '#6366F1';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(galvX, galvY + galvR);
-      ctx.bezierCurveTo(galvX, boardTop - 10, jockeyPx, boardTop + 10, jockeyPx, jockeyWireY - 26);
-      ctx.stroke();
-
-      // 7. Brass Jockey with Slider Contact
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.2)';
-      ctx.shadowBlur = 8;
-      ctx.shadowOffsetY = 4;
-
-      // Handle
-      const handleGrad = ctx.createLinearGradient(jockeyPx - 6, jockeyWireY - 28, jockeyPx + 6, jockeyWireY - 28);
-      handleGrad.addColorStop(0, '#1E293B');
-      handleGrad.addColorStop(0.5, '#475569');
-      handleGrad.addColorStop(1, '#0F172A');
-      ctx.fillStyle = handleGrad;
-      ctx.beginPath();
-      ctx.roundRect(jockeyPx - 6, jockeyWireY - 28, 12, 18, 2);
-      ctx.fill();
-
-      // Tip
-      ctx.fillStyle = '#F59E0B';
-      ctx.beginPath();
-      ctx.moveTo(jockeyPx - 4, jockeyWireY - 10);
-      ctx.lineTo(jockeyPx + 4, jockeyWireY - 10);
-      ctx.lineTo(jockeyPx + 1, jockeyWireY);
-      ctx.lineTo(jockeyPx - 1, jockeyWireY);
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-
-      // Active glow / badge
-      ctx.fillStyle = isNullBalance ? '#10B981' : '#0EA5E9';
-      ctx.beginPath();
-      ctx.arc(jockeyPx, jockeyWireY, 3.5, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.roundRect(jockeyPx - 26, jockeyWireY - 48, 52, 16, 3);
-      ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 9px monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(`${jockeyPosCm.toFixed(1)} cm`, jockeyPx, jockeyWireY - 36);
-
-      // 8. Canvas Status Banner
-      const bannerW = 320;
-      const bannerH = 34;
-      const bannerX = width / 2 - bannerW / 2;
-      const bannerY = 16;
-
-      ctx.save();
-      let bBg = 'rgba(241, 245, 249, 0.95)';
-      let bBorder = '#CBD5E1';
-      let bTitle = `Galvanometer Deflection: ${rawDeflection > 0 ? '+' : ''}${rawDeflection.toFixed(1)}°`;
-      let bSub = `Slide jockey to find Null Deflection (θ = 0°)`;
-
-      if (isNullBalance) {
-        bBg = 'rgba(236, 253, 245, 0.95)';
-        bBorder = '#10B981';
-        bTitle = '🎯 NULL DEFLECTION ACHIEVED (θ = 0.0°)';
-        bSub = `Balancing Length l = ${jockeyPosCm.toFixed(1)} cm | k = ${(potentialGradient * 1000).toFixed(2)} mV/cm`;
-      } else if (Math.abs(lengthDiff) < 3) {
-        bBg = 'rgba(254, 243, 199, 0.95)';
-        bBorder = '#F59E0B';
-        bTitle = `⚡ Near Balance (Δl = ${lengthDiff.toFixed(1)} cm)`;
-        bSub = `Fine-tune jockey position to find exact null point`;
-      }
-
-      ctx.fillStyle = bBg;
-      ctx.beginPath();
-      ctx.roundRect(bannerX, bannerY, bannerW, bannerH, 6);
-      ctx.fill();
-      ctx.strokeStyle = bBorder;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      ctx.fillStyle = isNullBalance ? '#065F46' : Math.abs(lengthDiff) < 3 ? '#92400E' : '#0F172A';
-      ctx.font = 'bold 11px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(bTitle, bannerX + bannerW / 2, bannerY + 14);
-
-      ctx.fillStyle = isNullBalance ? '#059669' : '#64748B';
-      ctx.font = '10px system-ui, sans-serif';
-      ctx.fillText(bSub, bannerX + bannerW / 2, bannerY + 28);
-      ctx.restore();
-
-      animId = requestAnimationFrame(render);
-    };
-
-    animId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animId);
-  }, [
-    driverEMF,
-    rheostatResistance,
-    mode,
-    activeCell,
-    shuntR,
-    jockeyPosCm,
-    isJockeyPressed,
-    potentialGradient,
-    rawDeflection,
-    isNullBalance,
-    lengthDiff,
-    e1,
-    e2,
-    cellInternalR,
-    theoreticalBalanceCm
-  ]);
-
-  // Pointer interactions for dragging jockey
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * canvas.width;
-    const y = ((e.clientY - rect.top) / rect.height) * canvas.height;
-
-    const boardLeft = 60;
-    const boardRight = canvas.width - 60;
-    const scaleStartPx = boardLeft + 50;
-    const scaleEndPx = boardRight - 50;
-    const scaleLenPx = scaleEndPx - scaleStartPx;
-
-    const boardTop = 135;
-    const wireYPositions = [boardTop + 28, boardTop + 58, boardTop + 88, boardTop + 118];
-
-    // Check which wire row was tapped
-    let clickedRow = -1;
-    for (let r = 0; r < 4; r++) {
-      if (Math.abs(y - wireYPositions[r]) < 18) {
-        clickedRow = r;
-        break;
-      }
-    }
-
-    if (clickedRow !== -1 || (y >= boardTop && y <= boardTop + 155)) {
-      isDraggingJockey.current = true;
-      (e.target as HTMLElement).setPointerCapture(e.pointerId);
-
-      const targetRow = clickedRow !== -1 ? clickedRow : Math.min(3, Math.floor(jockeyPosCm / 100));
-      const frac = Math.max(0, Math.min(1, (x - scaleStartPx) / scaleLenPx));
-      const isEven = targetRow % 2 === 0;
-      const wireCm = isEven ? frac * 100 : (1 - frac) * 100;
-      const totalCm = Math.round((targetRow * 100 + wireCm) * 10) / 10;
-      setJockeyPosCm(Math.max(0.5, Math.min(399.5, totalCm)));
-    }
+  /* Rheostat slider */
+  const setFracFromX = (x: number) => setFrac(clamp((x - POT.RHEO.x0 - 20) / (POT.RHEO.x1 - POT.RHEO.x0 - 40), 0, 1));
+  const onRDown = (e: React.PointerEvent<SVGGElement>) => { e.currentTarget.setPointerCapture(e.pointerId); rDrag.current = true; };
+  const onRMove = (e: React.PointerEvent<SVGGElement>) => { if (rDrag.current) setFracFromX(toSvg(e.clientX, e.clientY).x); };
+  const onRKey = (e: React.KeyboardEvent<SVGGElement>) => {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); setFrac(f => clamp(f - 0.01, 0, 1)); }
+    if (e.key === 'ArrowRight') { e.preventDefault(); setFrac(f => clamp(f + 0.01, 0, 1)); }
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !isDraggingJockey.current) return;
-
-    const rect = canvas.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * canvas.width;
-    const y = ((e.clientY - rect.top) / rect.height) * canvas.height;
-
-    const boardLeft = 60;
-    const boardRight = canvas.width - 60;
-    const scaleStartPx = boardLeft + 50;
-    const scaleEndPx = boardRight - 50;
-    const scaleLenPx = scaleEndPx - scaleStartPx;
-
-    const boardTop = 135;
-    const wireYPositions = [boardTop + 28, boardTop + 58, boardTop + 88, boardTop + 118];
-
-    let targetRow = Math.min(3, Math.floor(jockeyPosCm / 100));
-    for (let r = 0; r < 4; r++) {
-      if (Math.abs(y - wireYPositions[r]) < 16) {
-        targetRow = r;
-        break;
-      }
-    }
-
-    const frac = Math.max(0, Math.min(1, (x - scaleStartPx) / scaleLenPx));
-    const isEven = targetRow % 2 === 0;
-    const wireCm = isEven ? frac * 100 : (1 - frac) * 100;
-    const totalCm = Math.round((targetRow * 100 + wireCm) * 10) / 10;
-    setJockeyPosCm(Math.max(0.5, Math.min(399.5, totalCm)));
+  /* Recording */
+  const record = () => {
+    const v = parseReading(lInput);
+    if (activeCell === 0) { setMsg('Select a cell with the two-way key first.'); return; }
+    if (v === null) { setMsg('Type the balancing length l you read (total from A, in cm).'); return; }
+    if (!k1 || noBalance) { setMsg('There is no balance point in this setting — the deflection is on the same side everywhere.'); return; }
+    if (!isNullAt(l)) { setMsg('The galvanometer still deflects here. Tap either side and move the jockey to the point of no deflection.'); return; }
+    if (Math.abs(v - l) > L_TOL) { setMsg(`Check the reading: wire ${jp.wire + 1} starts at ${jp.wire * 100} cm — add the distance along that wire (see the hand lens).`); return; }
+    const lr = Math.round(v * 10) / 10;
+    const key = activeCell === 1 ? 'l1' : 'l2';
+    setRows(rs => {
+      const idx = rs.findIndex(r => Math.abs(r.rh - Rh) < 0.05 && r[key] === undefined);
+      if (idx >= 0) return rs.map((r, i) => (i === idx ? { ...r, [key]: lr } : r));
+      return [...rs, { rh: Rh, [key]: lr }];
+    });
+    setLInput('');
+    setMsg(activeCell === 1 ? 'Recorded l₁. Now move the plug to the other gap (E₂) and balance again without touching the rheostat.' : 'Recorded l₂. Change the rheostat (drag its slider) and repeat for both cells.');
+    press(false);
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    isDraggingJockey.current = false;
-    try {
-      (e.target as HTMLElement).releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
+  const complete = rows.filter(r => r.l1 !== undefined && r.l2 !== undefined);
+  const ratios = complete.map(r => (r.l1 as number) / (r.l2 as number));
+  const distinctRh = new Set(complete.map(r => r.rh)).size;
+  const showResult = complete.length >= MIN_ROWS && distinctRh >= MIN_ROWS;
+  const ratio = mean(ratios), trueRatio = cells.E1 / cells.E2;
+  const errPct = (Math.abs(ratio - trueRatio) / trueRatio) * 100;
+
+  const stepIdx = !placed ? 0 : !circuit.ok ? 1 : !k1 ? 2 : showResult ? 6 : complete.length > 0 ? 5 : rows.some(r => r.l1 !== undefined) ? 4 : 3;
+  const hint = !placed
+    ? `Drag each piece of apparatus from the shelf onto its outline (${kit.count}/${kit.total}).`
+    : !circuit.ok ? `Wiring (press a terminal and drag to another, or click one then the other): ${circuit.why}`
+      : !k1 ? 'Circuit correct. Insert the plug in K₁ to send a steady current through the potentiometer wire.'
+        : activeCell === 0 ? 'Insert a plug in the two-way key: gap 1 brings E₁ into the galvanometer circuit, gap 2 brings E₂.'
+          : noBalance && contact ? `Same-side deflection at every point: the fall of potential across the whole wire (${Vwire.toFixed(2)} V) is less than the cell's EMF. Reduce the rheostat resistance.`
+            : contact ? (isNullAt(l) ? 'No deflection — null point. Read l with the hand lens (wire start + distance along it) and record it.' : `Deflection ${defl > 0 ? 'right' : 'left'} ${Math.min(Math.abs(defl), GALVO_DIVS).toFixed(1)} div. Tap at two points giving opposite deflections, then close in on the null point.`)
+              : 'Drag the jockey along the wires (it lifts while sliding), click it to tap. ← → move 1 mm, Shift+← → 10 cm.';
+
+  const reset = () => {
+    kit.reset(); wiring.clear(); setK1(false); setK2(0); setFrac(0.5); setL(50); setRows([]); setLInput(''); setMsg(''); press(false);
   };
 
   return (
-    <div className="flex flex-col gap-6 w-full max-w-6xl mx-auto p-4 select-none">
-      {/* Simulation Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-sky-500" />
-            Potentiometer — Comparison of EMF & Internal Resistance
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Compare EMFs of two cells <span className="font-semibold text-slate-700">(E₁/E₂ = l₁/l₂)</span> and determine internal resistance <span className="font-semibold text-slate-700">r = R(l₁ - l₂)/l₂</span> with 400 cm potentiometer.
-          </p>
-        </div>
+    <LabShell
+      title="Potentiometer — Comparing EMFs of Two Cells"
+      subtitle="Assemble the primary and secondary circuits, find the balancing lengths l₁ and l₂ for a Leclanché and a Daniell cell, then E₁/E₂ = l₁/l₂."
+      accent={LAB_COLORS.blue}
+      steps={STEPS}
+      currentStep={stepIdx}
+      hint={hint}
+      onReset={reset}
+      bench={
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Potentiometer bench">
+          <LabDefs />
+          <LabWall width={W} height={H} />
+          <LabTable y={POT.TABLE_Y} width={W} height={H - POT.TABLE_Y} />
 
-        {/* Experiment Mode Selector */}
-        <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-semibold">
-          <button
-            onClick={() => setMode('compareEmf')}
-            className={`px-3 py-1.5 rounded-lg transition ${
-              mode === 'compareEmf' ? 'bg-sky-500 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            1. Comparison of EMF
-          </button>
-          <button
-            onClick={() => setMode('internalResistance')}
-            className={`px-3 py-1.5 rounded-lg transition ${
-              mode === 'internalResistance' ? 'bg-sky-500 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            2. Internal Resistance
-          </button>
-        </div>
-      </div>
+          {kit.placed.board && <PotBoard />}
+          {kit.placed.driver && <CellShape x={POT.DRIVER.x} y={POT.DRIVER.y} kind="accumulator" label="E₀ 2 V" />}
+          {kit.placed.k1 && <PlugKey x={POT.K1.x} y={POT.K1.y} closed={k1} disabled={!ready} onToggle={() => setK1(v => !v)} />}
+          {kit.placed.rheo && <Rheostat frac={frac} onDown={onRDown} onMove={onRMove} onUp={() => { rDrag.current = false; }} onKey={onRKey} />}
+          {kit.placed.e1 && <CellShape x={POT.E1.x} y={POT.E1.y} kind="leclanche" label="E₁" />}
+          {kit.placed.e2 && <CellShape x={POT.E2.x} y={POT.E2.y} kind="daniell" label="E₂" />}
+          {kit.placed.k2 && <TwoWayKey x={POT.K2.x} y={POT.K2.y} pos={k2} disabled={!ready} onSet={setK2} />}
+          {kit.placed.galvo && <AnalogMeter x={POT.GALVO.x} y={POT.GALVO.y} symbol="G" value={defl} range={GALVO_DIVS} divisions={60} labelEvery={10} centreZero label="Galvanometer (div)" />}
 
-      {/* Main Simulation Stage Canvas */}
-      <div className="relative bg-white rounded-2xl border border-slate-200 shadow-md overflow-hidden flex flex-col items-center">
-        <canvas
-          ref={canvasRef}
-          width={900}
-          height={320}
-          className="w-full h-auto cursor-ew-resize touch-none"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-        />
-
-        {/* Action Controls Bar */}
-        <div className="w-full bg-slate-50 border-t border-slate-200 px-6 py-3 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4 text-xs text-slate-600">
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block animate-pulse"></span>
-              Slide jockey across all 4 wire segments (0 to 400 cm) to locate Null Point (θ = 0°)
-            </span>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setJockeyPosCm(parseFloat(theoreticalBalanceCm.toFixed(1)))}
-              className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 transition"
-            >
-              Auto-Align to Null Point
-            </button>
-
-            <button
-              onClick={addObservation}
-              className="px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 text-white active:scale-95 flex items-center gap-1.5 shadow-sm transition"
-            >
-              <Plus className="w-4 h-4" />
-              Record Reading
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Parameter Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        {/* Card 1: Two-Way Key Selection */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider block mb-2">
-              {mode === 'compareEmf' ? 'Two-Way Key (Cell Select)' : 'Key K₂ (Shunt Circuit)'}
-            </label>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                onClick={() => setActiveCell('cell1')}
-                className={`py-2 px-2 rounded-lg text-xs font-bold transition ${
-                  activeCell === 'cell1'
-                    ? 'bg-sky-500 text-white shadow-sm'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                {mode === 'compareEmf' ? 'Cell 1 (1.45V)' : 'Open (l₁)'}
-              </button>
-              <button
-                onClick={() => setActiveCell('cell2')}
-                className={`py-2 px-2 rounded-lg text-xs font-bold transition ${
-                  activeCell === 'cell2'
-                    ? 'bg-amber-500 text-white shadow-sm'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                {mode === 'compareEmf' ? 'Cell 2 (1.08V)' : 'Closed (l₂)'}
-              </button>
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Active Mode:</span>
-            <span className="font-semibold text-slate-800">
-              {mode === 'compareEmf'
-                ? activeCell === 'cell1' ? 'Leclanché Cell' : 'Daniel Cell'
-                : activeCell === 'cell1' ? 'Open Circuit' : `Shunted with R=${shuntR}Ω`}
-            </span>
-          </div>
-        </div>
-
-        {/* Card 2: Driver EMF & Rheostat */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-1">
-              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                Driver EMF (V)
-              </label>
-              <span className="text-xs font-bold font-mono text-slate-800">{driverEMF.toFixed(1)} V</span>
-            </div>
-            <input
-              type="range"
-              min="2.0"
-              max="6.0"
-              step="0.5"
-              value={driverEMF}
-              onChange={e => setDriverEMF(parseFloat(e.target.value))}
-              className="w-full accent-sky-500 cursor-pointer"
-            />
-
-            <div className="flex justify-between items-center mt-2 mb-1">
-              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                Rheostat Rh
-              </label>
-              <span className="text-xs font-bold font-mono text-slate-800">{rheostatResistance} Ω</span>
-            </div>
-            <input
-              type="range"
-              min="5"
-              max="40"
-              step="5"
-              value={rheostatResistance}
-              onChange={e => setRheostatResistance(parseInt(e.target.value))}
-              className="w-full accent-sky-500 cursor-pointer"
-            />
-          </div>
-
-          <div className="mt-3 pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Gradient k:</span>
-            <span className="font-mono font-bold text-sky-600 text-xs">
-              {(potentialGradient * 1000).toFixed(2)} mV/cm
-            </span>
-          </div>
-        </div>
-
-        {/* Card 3: Shunt Resistance Box (for Internal Resistance Mode) */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-2">
-              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                Shunt Resistor (R)
-              </label>
-              <span className="text-sm font-bold font-mono text-indigo-600">{shuntR} Ω</span>
-            </div>
-            <div className="grid grid-cols-4 gap-1.5">
-              {[2, 5, 10, 20].map(rVal => (
-                <button
-                  key={rVal}
-                  onClick={() => setShuntR(rVal)}
-                  disabled={mode === 'compareEmf'}
-                  className={`py-1.5 rounded-lg text-xs font-bold transition ${
-                    shuntR === rVal && mode === 'internalResistance'
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-40'
-                  }`}
-                >
-                  {rVal}Ω
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Internal r:</span>
-            <span className="font-mono font-bold text-slate-800">{cellInternalR.toFixed(1)} Ω</span>
-          </div>
-        </div>
-
-        {/* Card 4: Jockey Reading & Theoretical Lengths */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-1">
-              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Jockey Position</span>
-              <span className="text-sm font-mono font-bold text-sky-600">{jockeyPosCm.toFixed(1)} cm</span>
-            </div>
-            <div className="text-[11px] text-slate-500">
-              Wire {Math.min(4, Math.floor(jockeyPosCm / 100) + 1)} of 4
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex flex-col gap-1 text-xs">
-            <div className="flex justify-between">
-              <span className="text-slate-500">Null Point l:</span>
-              <span className="font-mono font-bold text-emerald-600">
-                {theoreticalBalanceCm.toFixed(1)} cm
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">l₁ (E₁) / l₂ (E₂):</span>
-              <span className="font-mono font-semibold text-slate-700">
-                {theoreticalL1.toFixed(1)} / {theoreticalL2.toFixed(1)} cm
-              </span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Observation Table & Data Analysis */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-          <div>
-            <h3 className="text-base font-bold text-slate-900">Observation Table</h3>
-            <p className="text-xs text-slate-500">
-              {mode === 'compareEmf'
-                ? 'Comparison of EMF of Two Primary Cells (E₁/E₂ = l₁/l₂)'
-                : 'Determination of Internal Resistance of a Primary Cell (r = R(l₁ - l₂)/l₂)'}
-            </p>
-          </div>
-
-          {observationTable.length > 0 && (
-            <button
-              onClick={() => setObservationTable([])}
-              className="text-xs text-rose-600 hover:text-rose-700 flex items-center gap-1 font-medium transition"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Clear Table
-            </button>
+          {kit.placed.jockey && (
+            <g role="slider" tabIndex={0} aria-label="Jockey: drag along the wires, click or Enter to tap, arrow keys move 1 mm"
+              aria-valuemin={0} aria-valuemax={1000} aria-valuenow={l} className="lab-draggable"
+              style={{ cursor: 'grab', touchAction: 'none', outline: 'none' }}
+              onPointerDown={onJDown} onPointerMove={onJMove} onPointerUp={onJUp} onPointerCancel={onJUp} onKeyDown={onJKey}>
+              <rect x={jp.x - 14} y={jp.y - 40} width={28} height={44} fill="transparent" />
+              <JockeyShape x={jp.x} y={jp.y} contact={contact} />
+            </g>
           )}
-        </div>
 
-        {observationTable.length === 0 ? (
-          <div className="text-center py-8 text-slate-400 text-xs bg-slate-50 rounded-lg border border-dashed border-slate-200">
-            No readings recorded yet. Locate null points on the wire and click &quot;Record Reading&quot;.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold">
-                  <th className="py-2.5 px-3">#</th>
-                  <th className="py-2.5 px-3">Mode</th>
-                  <th className="py-2.5 px-3">Driver EMF (V)</th>
-                  <th className="py-2.5 px-3">Balance Length l₁ (cm)</th>
-                  <th className="py-2.5 px-3">Balance Length l₂ (cm)</th>
-                  <th className="py-2.5 px-3">Shunt R (Ω)</th>
-                  <th className="py-2.5 px-3">Calculated Result</th>
-                  <th className="py-2.5 px-3">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {observationTable.map(row => (
-                  <tr key={row.srNo} className="hover:bg-slate-50/80 transition">
-                    <td className="py-2.5 px-3 font-mono text-slate-500">{row.srNo}</td>
-                    <td className="py-2.5 px-3 font-semibold text-slate-800">{row.mode}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-800">{row.driverEMF.toFixed(1)}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-sky-600">{row.cell1LengthCm.toFixed(1)}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-amber-600">{row.cell2LengthCm?.toFixed(1) || '—'}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-700">{row.shuntR ? `${row.shuntR} Ω` : '—'}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-indigo-600">{row.calculatedRatioOrR}</td>
-                    <td className="py-2.5 px-3">
-                      <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800">
-                        {row.status}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {/* Theoretical Formula Reference */}
-        <div className="mt-5 p-4 rounded-xl bg-sky-50/70 border border-sky-100 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 text-xs text-sky-950">
-          <div>
-            <div className="font-bold text-sky-900 mb-0.5">Key Potentiometer Principles:</div>
-            <ul className="list-disc list-inside text-sky-800 space-y-0.5">
-              <li><strong>Potential Gradient:</strong> k = V / L (Potential drop per unit length).</li>
-              <li><strong>EMF Ratio:</strong> E&sub1; / E&sub2; = l&sub1; / l&sub2; (since E&sub1; = k &middot; l&sub1; and E&sub2; = k &middot; l&sub2;).</li>
-              <li><strong>Internal Resistance:</strong> r = R &middot; (l&sub1; - l&sub2;) / l&sub2; where l&sub1; is open circuit length and l&sub2; is shunted length.</li>
-            </ul>
-          </div>
-          <div className="bg-white px-4 py-3 rounded-lg border border-sky-200 text-center shrink-0">
-            <div className="text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Null Condition</div>
-            <div className="font-mono font-bold text-sm text-sky-600 mt-0.5">E = k &middot; l</div>
-          </div>
-        </div>
-      </div>
-    </div>
+          <WiringLayer svgRef={svgRef} terminals={terminals} wires={wiring.wires} onAdd={wiring.add} onRemove={wiring.removeAt} disabled={!placed} onMessage={setMsg} />
+          <AssemblyLayer svgRef={svgRef} items={ITEMS} placed={kit.placed} onPlace={kit.place} onMessage={setMsg} shelf={POT.SHELF} />
+        </svg>
+      }
+      side={
+        <>
+          {!ready && <SetupChecklist items={ITEMS} placed={kit.placed} extra={[{ label: 'Primary & secondary wired correctly', done: placed && circuit.ok }]} />}
+          <Panel title="Hand lens at the jockey" icon={<Ruler size={14} />}>
+            <ScaleMagnifier local={jp.local} caption={`Wire ${jp.wire + 1} — starts at l = ${jp.wire * 100} cm`} contact={contact} />
+            <div className="grid grid-cols-3 gap-2 mt-3">
+              <LabButton onClick={() => nudge(-0.1)} disabled={!kit.placed.jockey} aria-label="Move jockey 1 mm back">◀ 1 mm</LabButton>
+              <LabButton variant="primary" onClick={doTap} disabled={!kit.placed.jockey}>Tap</LabButton>
+              <LabButton onClick={() => nudge(0.1)} disabled={!kit.placed.jockey} aria-label="Move jockey 1 mm on">1 mm ▶</LabButton>
+            </div>
+          </Panel>
+          <Panel title="Record balancing length" icon={<Gauge size={14} />}>
+            <ReadoutGrid>
+              <Readout label="Rheostat Rh" value={Rh.toFixed(1)} unit="Ω" />
+              <Readout label="Cell in circuit" value={activeCell === 0 ? '—' : activeCell === 1 ? 'E₁' : 'E₂'} />
+            </ReadoutGrid>
+            <div className="mt-3"><ReadingField label="Balancing length l from A" value={lInput} onChange={setLInput} unit="cm" disabled={!ready} /></div>
+            <LabButton variant="primary" className="w-full mt-3" onClick={record} disabled={!ready}>Record</LabButton>
+          </Panel>
+          <Panel title="Primary circuit" icon={<Zap size={14} />}>
+            <p className="text-xs" style={{ color: LAB_COLORS.muted }}>
+              Driver accumulator 2 V. Keep the rheostat low enough that the fall of potential along the whole wire exceeds both EMFs; never change it between balancing E₁ and E₂.
+              Max rheostat {RHEO_MAX} Ω.
+            </p>
+          </Panel>
+          {msg && <p className="text-sm px-1" style={{ color: LAB_COLORS.muted }} role="status">{msg}</p>}
+        </>
+      }
+      bottom={
+        <>
+          {showResult && (
+            <ResultBanner title={`E₁ / E₂ = ${ratio.toFixed(3)}`}>
+              <p>Mean of l₁/l₂ over {complete.length} rheostat settings = {ratio.toFixed(3)}. The ratio is independent of the current in the wire, as expected.</p>
+              <p>Reference (high-resistance digital voltmeter): E₁ = {cells.E1.toFixed(3)} V, E₂ = {cells.E2.toFixed(3)} V → E₁/E₂ = {trueRatio.toFixed(3)}. Error {errPct.toFixed(2)} %.</p>
+            </ResultBanner>
+          )}
+          <ObservationTable
+            columns={['S.No.', 'Rh (Ω)', 'l₁ for E₁ (cm)', 'l₂ for E₂ (cm)', 'E₁/E₂ = l₁/l₂']}
+            rows={rows.map((r, i) => [i + 1, r.rh.toFixed(1), r.l1 !== undefined ? r.l1.toFixed(1) : '—', r.l2 !== undefined ? r.l2.toFixed(1) : '—',
+              r.l1 !== undefined && r.l2 !== undefined ? (r.l1 / r.l2).toFixed(3) : '—'])}
+            onClear={() => setRows([])}
+            emptyText={`Balance E₁ and E₂ at the same rheostat setting; repeat for ${MIN_ROWS} settings.`}
+          />
+        </>
+      }
+    />
   );
 };
 

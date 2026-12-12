@@ -1,1179 +1,435 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { RotateCcw, Lock, Unlock, ZoomIn, CheckCircle2 } from 'lucide-react';
-
-// Objects available for measurement
-const OBJECTS = {
-  wire: { id: 'wire', label: 'Copper Wire', trueDiameter: 1.24, color: '#EA580C', type: 'cylinder' },
-  ball: { id: 'ball', label: 'Ball Bearing', trueDiameter: 4.38, color: '#94A3B8', type: 'sphere' },
-  plate: { id: 'plate', label: 'Glass Plate', trueDiameter: 0.85, color: '#38BDF8', type: 'plate' },
-  leadShot: { id: 'leadShot', label: 'Lead Shot', trueDiameter: 2.76, color: '#475569', type: 'sphere' },
-  zeroCheck: { id: 'zeroCheck', label: 'Zero Check (None)', trueDiameter: 0.0, color: 'transparent', type: 'none' },
-};
-
-type ObjectKey = keyof typeof OBJECTS;
-
-interface ObservationRow {
-  srNo: number;
-  object: string;
-  msr: number;
-  csr: number;
-  totalReading: number;
-  correctedReading: number;
-}
-
-export default function ScrewGaugeLab() {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const animRef = useRef<number>(0);
-
-  // Simulation parameters: Pitch = 0.5 mm, 50 divisions => Least Count = 0.01 mm
-  const PITCH = 0.5;
-  const DIVISIONS = 50;
-  const LEAST_COUNT = PITCH / DIVISIONS; // 0.01 mm
-
-  // Internal physical state in ref for 60fps canvas loop
-  const simState = useRef({
-    gap: 8.0, // mm (current opening between anvil and spindle)
-    selectedObject: 'wire' as ObjectKey,
-    isLocked: false,
-    zeroErrorDivs: 0, // divisions (+ve or -ve zero error)
-    isDraggingThimble: false,
-    dragStartY: 0,
-    dragStartGap: 8.0,
-    ratchetEngaged: false,
-    ratchetFlashTimer: 0,
-    touchGlowTimer: 0,
-    hoveredPart: null as string | null,
-    zoomLensActive: true,
-  });
-
-  // UI state for React display cards
-  const [uiState, setUiState] = useState({
-    gap: 8.0,
-    selectedObject: 'wire' as ObjectKey,
-    isLocked: false,
-    zeroErrorDivs: 0,
-    msr: 8.0,
-    csr: 0,
-    observedReading: 8.0,
-    zeroCorrection: 0,
-    correctedReading: 8.0,
-    ratchetEngaged: false,
-    zoomLensActive: true,
-  });
-
-  const [observations, setObservations] = useState<ObservationRow[]>([]);
-  const [activeTab, setActiveTab] = useState<'controls' | 'table'>('controls');
-
-  // Helper to sync ref state with React UI
-  const syncUI = useCallback(() => {
-    const s = simState.current;
-    const currentGap = s.gap;
-
-    // Linear Main Scale Reading (multiples of 0.5 mm)
-    const msr = Math.floor(currentGap / PITCH) * PITCH;
-
-    // Circular / Thimble Scale Reading (0 to 49)
-    // Fraction of pitch remaining divided by least count
-    const rem = currentGap - msr;
-    let csr = Math.round(rem / LEAST_COUNT) % DIVISIONS;
-    if (csr < 0) csr += DIVISIONS;
-
-    const observed = msr + csr * LEAST_COUNT;
-    const zeroCorr = -s.zeroErrorDivs * LEAST_COUNT;
-    const corrected = Math.max(0, observed + zeroCorr);
-
-    setUiState({
-      gap: currentGap,
-      selectedObject: s.selectedObject,
-      isLocked: s.isLocked,
-      zeroErrorDivs: s.zeroErrorDivs,
-      msr: Number(msr.toFixed(2)),
-      csr,
-      observedReading: Number(observed.toFixed(2)),
-      zeroCorrection: Number(zeroCorr.toFixed(2)),
-      correctedReading: Number(corrected.toFixed(2)),
-      ratchetEngaged: s.ratchetEngaged,
-      zoomLensActive: s.zoomLensActive,
-    });
-  }, [PITCH, DIVISIONS, LEAST_COUNT]);
-
-  // Adjust gap with boundary and ratchet collision detection
-  const adjustGap = useCallback((deltaMm: number) => {
-    const s = simState.current;
-    if (s.isLocked) return;
-
-    const objMin = OBJECTS[s.selectedObject].trueDiameter;
-    const newGap = s.gap + deltaMm;
-
-    if (deltaMm < 0 && newGap <= objMin + 0.001) {
-      // Reached object surface - engage ratchet!
-      s.gap = objMin;
-      s.ratchetEngaged = true;
-      s.ratchetFlashTimer = 15;
-      s.touchGlowTimer = 20;
-    } else {
-      s.gap = Math.max(objMin, Math.min(25.0, newGap));
-      s.ratchetEngaged = false;
-    }
-    syncUI();
-  }, [syncUI]);
-
-  // Canvas drawing loop
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const s = simState.current;
-    const W = canvas.width;
-    const H = canvas.height;
-
-    // Decay visual timers
-    if (s.ratchetFlashTimer > 0) s.ratchetFlashTimer--;
-    if (s.touchGlowTimer > 0) s.touchGlowTimer--;
-
-    // ── 1. Lab Bench Background ──
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, W, H);
-
-    // Subtle dot grid (real lab bench)
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.04)';
-    const dotSpacing = 24;
-    for (let x = 12; x < W; x += dotSpacing) {
-      for (let y = 12; y < H; y += dotSpacing) {
-        ctx.beginPath();
-        ctx.arc(x, y, 1.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // Subtle edge gradient shadow on bench
-    const benchShadow = ctx.createLinearGradient(0, H - 40, 0, H);
-    benchShadow.addColorStop(0, 'rgba(0,0,0,0)');
-    benchShadow.addColorStop(1, 'rgba(0,0,0,0.03)');
-    ctx.fillStyle = benchShadow;
-    ctx.fillRect(0, H - 40, W, 40);
-
-    // ── Coordinate Layout Constants ──
-    const centerY = H / 2 - 10;
-    const anvilX = 220; // X position of the anvil face
-    const pxPerMm = 14; // pixels per millimeter on main scale
-    const spindleX = anvilX + s.gap * pxPerMm; // X position of spindle face
-    const sleeveStartX = 420; // Fixed starting X of barrel/sleeve
-    const thimbleStartX = sleeveStartX + s.gap * pxPerMm; // Thimble shifts right as spindle opens
-
-    // ── 2. Measurement Object in the Gap ──
-    const currentObj = OBJECTS[s.selectedObject];
-    if (currentObj.type !== 'none' && currentObj.trueDiameter > 0) {
-      const objWidthPx = currentObj.trueDiameter * pxPerMm;
-      const objCenterX = anvilX + objWidthPx / 2;
-      const objRadiusPx = Math.min(objWidthPx / 2, 45);
-
-      ctx.save();
-      // Drop shadow on bench
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.15)';
-      ctx.shadowBlur = 10;
-      ctx.shadowOffsetY = 12;
-
-      if (currentObj.type === 'sphere') {
-        const radGrad = ctx.createRadialGradient(
-          objCenterX - objRadiusPx * 0.3,
-          centerY - objRadiusPx * 0.3,
-          objRadiusPx * 0.1,
-          objCenterX,
-          centerY,
-          objRadiusPx
-        );
-        radGrad.addColorStop(0, '#FFFFFF');
-        radGrad.addColorStop(0.3, currentObj.color);
-        radGrad.addColorStop(0.85, '#334155');
-        radGrad.addColorStop(1, '#0F172A');
-
-        ctx.fillStyle = radGrad;
-        ctx.beginPath();
-        ctx.arc(objCenterX, centerY, objRadiusPx, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.strokeStyle = '#64748B';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      } else if (currentObj.type === 'cylinder') {
-        // Copper wire
-        const wireH = 110;
-        const wireGrad = ctx.createLinearGradient(
-          anvilX,
-          centerY - wireH / 2,
-          anvilX + objWidthPx,
-          centerY + wireH / 2
-        );
-        wireGrad.addColorStop(0, '#FB923C');
-        wireGrad.addColorStop(0.4, '#EA580C');
-        wireGrad.addColorStop(0.8, '#C2410C');
-        wireGrad.addColorStop(1, '#7C2D12');
-
-        ctx.fillStyle = wireGrad;
-        ctx.beginPath();
-        ctx.roundRect(anvilX, centerY - wireH / 2, objWidthPx, wireH, 3);
-        ctx.fill();
-
-        ctx.strokeStyle = '#9A3412';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      } else if (currentObj.type === 'plate') {
-        // Glass/Metal Plate
-        const plateH = 120;
-        const plateGrad = ctx.createLinearGradient(
-          anvilX,
-          centerY - plateH / 2,
-          anvilX + objWidthPx,
-          centerY + plateH / 2
-        );
-        plateGrad.addColorStop(0, 'rgba(56, 189, 248, 0.7)');
-        plateGrad.addColorStop(0.5, 'rgba(14, 165, 233, 0.5)');
-        plateGrad.addColorStop(1, 'rgba(2, 132, 199, 0.8)');
-
-        ctx.fillStyle = plateGrad;
-        ctx.beginPath();
-        ctx.roundRect(anvilX, centerY - plateH / 2, objWidthPx, plateH, 2);
-        ctx.fill();
-
-        ctx.strokeStyle = '#0284C7';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // ── 3. Contact Glow on Faces (when touching) ──
-    const isTouching = s.gap <= currentObj.trueDiameter + 0.02;
-    if (isTouching && currentObj.type !== 'none') {
-      ctx.save();
-      ctx.shadowColor = '#0EA5E9';
-      ctx.shadowBlur = 14;
-      ctx.strokeStyle = '#38BDF8';
-      ctx.lineWidth = 3;
-
-      // Anvil contact line
-      ctx.beginPath();
-      ctx.moveTo(anvilX, centerY - 24);
-      ctx.lineTo(anvilX, centerY + 24);
-      ctx.stroke();
-
-      // Spindle contact line
-      ctx.beginPath();
-      ctx.moveTo(spindleX, centerY - 24);
-      ctx.lineTo(spindleX, centerY + 24);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // ── 4. Photorealistic Micrometer Body ──
-
-    // A. Cast U-Frame
-    ctx.save();
-    ctx.shadowColor = 'rgba(15, 23, 42, 0.18)';
-    ctx.shadowBlur = 18;
-    ctx.shadowOffsetY = 8;
-
-    const frameGrad = ctx.createLinearGradient(60, centerY - 140, 360, centerY + 160);
-    frameGrad.addColorStop(0, '#F1F5F9'); // Outer metallic edge
-    frameGrad.addColorStop(0.18, '#CBD5E1');
-    frameGrad.addColorStop(0.5, '#64748B'); // Main dark steel body
-    frameGrad.addColorStop(0.82, '#334155');
-    frameGrad.addColorStop(1, '#1E293B');
-
-    // Draw solid U-frame path
-    ctx.fillStyle = frameGrad;
-    ctx.beginPath();
-    ctx.moveTo(anvilX, centerY - 26);
-    ctx.lineTo(140, centerY - 26);
-    ctx.bezierCurveTo(70, centerY - 26, 60, centerY + 140, 240, centerY + 140);
-    ctx.bezierCurveTo(340, centerY + 140, 370, centerY + 60, 370, centerY + 26);
-    ctx.lineTo(sleeveStartX, centerY + 26);
-    ctx.lineTo(sleeveStartX, centerY - 26);
-    ctx.lineTo(370, centerY - 26);
-    ctx.bezierCurveTo(340, centerY - 20, 300, centerY + 80, 240, centerY + 80);
-    ctx.bezierCurveTo(150, centerY + 80, 140, centerY + 20, anvilX, centerY + 20);
-    ctx.closePath();
-    ctx.fill();
-
-    // Metallic outer bevel stroke
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    // Chrome highlight inner stroke
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.arc(240, centerY + 138, 140, Math.PI * 0.8, Math.PI * 1.8, true);
-    ctx.stroke();
-
-    // Lab nameplate on frame
-    ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 10px "Plus Jakarta Sans", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('E-PRAYOG 0-25mm', 220, centerY + 115);
-    ctx.fillStyle = '#38BDF8';
-    ctx.font = '9px "JetBrains Mono", monospace';
-    ctx.fillText('LC = 0.01 mm (0.5mm / 50 div)', 220, centerY + 130);
-
-    ctx.restore();
-
-    // B. Anvil (Left Fixed Face)
-    ctx.save();
-    const anvilGrad = ctx.createLinearGradient(anvilX - 35, centerY - 16, anvilX, centerY + 16);
-    anvilGrad.addColorStop(0, '#CBD5E1');
-    anvilGrad.addColorStop(0.5, '#F8FAFC');
-    anvilGrad.addColorStop(1, '#94A3B8');
-    ctx.fillStyle = anvilGrad;
-    ctx.beginPath();
-    ctx.roundRect(anvilX - 35, centerY - 16, 35, 32, 2);
-    ctx.fill();
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Hardened carbide face tip on anvil
-    ctx.fillStyle = '#334155';
-    ctx.fillRect(anvilX - 3, centerY - 16, 3, 32);
-    ctx.restore();
-
-    // C. Spindle (Movable Shaft from Sleeve to Spindle Face)
-    ctx.save();
-    const spindleW = sleeveStartX + 50 - spindleX;
-    if (spindleW > 0) {
-      const spindleGrad = ctx.createLinearGradient(spindleX, centerY - 16, spindleX, centerY + 16);
-      spindleGrad.addColorStop(0, '#F1F5F9');
-      spindleGrad.addColorStop(0.3, '#E2E8F0');
-      spindleGrad.addColorStop(0.7, '#94A3B8');
-      spindleGrad.addColorStop(1, '#475569');
-
-      ctx.fillStyle = spindleGrad;
-      ctx.beginPath();
-      ctx.roundRect(spindleX, centerY - 16, spindleW, 32, 2);
-      ctx.fill();
-      ctx.strokeStyle = '#64748B';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      // Carbide face tip on spindle
-      ctx.fillStyle = '#334155';
-      ctx.fillRect(spindleX, centerY - 16, 3, 32);
-    }
-    ctx.restore();
-
-    // D. Lock Lever on Frame
-    ctx.save();
-    const lockX = 390;
-    const lockY = centerY - 32;
-    ctx.fillStyle = s.isLocked ? '#F59E0B' : '#64748B';
-    ctx.beginPath();
-    ctx.roundRect(lockX - 7, lockY - 14, 14, 20, 3);
-    ctx.fill();
-    ctx.strokeStyle = '#1E293B';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Small lever arm
-    ctx.save();
-    ctx.translate(lockX, lockY - 4);
-    ctx.rotate(s.isLocked ? -Math.PI / 4 : 0);
-    ctx.fillStyle = '#334155';
-    ctx.fillRect(-3, -16, 6, 16);
-    ctx.fillStyle = '#F8FAFC';
-    ctx.beginPath();
-    ctx.arc(0, -16, 5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    ctx.restore();
-
-    // E. Sleeve / Barrel (Main Scale)
-    const sleeveLength = 25 * pxPerMm + 60; // accommodates 0-25mm scale + margin
-    const sleeveH = 46;
-    const sleeveY = centerY - sleeveH / 2;
-
-    ctx.save();
-    const sleeveGrad = ctx.createLinearGradient(sleeveStartX, sleeveY, sleeveStartX, sleeveY + sleeveH);
-    sleeveGrad.addColorStop(0, '#FFFFFF');
-    sleeveGrad.addColorStop(0.2, '#F1F5F9');
-    sleeveGrad.addColorStop(0.5, '#E2E8F0');
-    sleeveGrad.addColorStop(0.85, '#CBD5E1');
-    sleeveGrad.addColorStop(1, '#94A3B8');
-
-    ctx.fillStyle = sleeveGrad;
-    ctx.beginPath();
-    ctx.roundRect(sleeveStartX, sleeveY, sleeveLength, sleeveH, 3);
-    ctx.fill();
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Horizontal Datum Reference Line (Black / Dark Slate)
-    ctx.strokeStyle = '#0F172A';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(sleeveStartX + 10, centerY);
-    ctx.lineTo(sleeveStartX + sleeveLength - 10, centerY);
-    ctx.stroke();
-
-    // Main Scale Markings on Sleeve
-    // Visible up to thimbleStartX
-    ctx.fillStyle = '#0F172A';
-    ctx.strokeStyle = '#0F172A';
-    ctx.font = '9px "JetBrains Mono", monospace';
-    ctx.textAlign = 'center';
-
-    for (let mm = 0; mm <= 25; mm++) {
-      const markX = sleeveStartX + 20 + mm * pxPerMm;
-      if (markX > thimbleStartX - 2) break; // Covered by thimble
-
-      // 1 mm marks ABOVE datum line
-      const isMajor = mm % 5 === 0;
-      const tickH = isMajor ? 14 : 9;
-
-      ctx.lineWidth = isMajor ? 1.4 : 0.9;
-      ctx.beginPath();
-      ctx.moveTo(markX, centerY);
-      ctx.lineTo(markX, centerY - tickH);
-      ctx.stroke();
-
-      if (isMajor) {
-        ctx.fillText(`${mm}`, markX, centerY - tickH - 4);
-      }
-
-      // 0.5 mm marks BELOW datum line
-      if (mm < 25) {
-        const halfMarkX = markX + 0.5 * pxPerMm;
-        if (halfMarkX < thimbleStartX - 2) {
-          ctx.lineWidth = 0.9;
-          ctx.beginPath();
-          ctx.moveTo(halfMarkX, centerY);
-          ctx.lineTo(halfMarkX, centerY + 8);
-          ctx.stroke();
-        }
-      }
-    }
-    ctx.restore();
-
-    // F. Thimble (Rotary Barrel with 50 divisions)
-    const thimbleW = 120;
-    const thimbleH = 68;
-    const thimbleY = centerY - thimbleH / 2;
-    const bevelW = 18;
-
-    ctx.save();
-    // Drop shadow under thimble
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.12)';
-    ctx.shadowBlur = 12;
-    ctx.shadowOffsetY = 4;
-
-    // Thimble cylindrical body gradient
-    const thimbleGrad = ctx.createLinearGradient(thimbleStartX, thimbleY, thimbleStartX, thimbleY + thimbleH);
-    thimbleGrad.addColorStop(0, '#FFFFFF');
-    thimbleGrad.addColorStop(0.2, '#E2E8F0');
-    thimbleGrad.addColorStop(0.5, '#94A3B8');
-    thimbleGrad.addColorStop(0.8, '#475569');
-    thimbleGrad.addColorStop(1, '#1E293B');
-
-    // Thimble Body with beveled leading edge
-    ctx.fillStyle = thimbleGrad;
-    ctx.beginPath();
-    ctx.moveTo(thimbleStartX + bevelW, thimbleY);
-    ctx.lineTo(thimbleStartX + thimbleW, thimbleY);
-    ctx.lineTo(thimbleStartX + thimbleW, thimbleY + thimbleH);
-    ctx.lineTo(thimbleStartX + bevelW, thimbleY + thimbleH);
-    ctx.lineTo(thimbleStartX, centerY + sleeveH / 2 + 3);
-    ctx.lineTo(thimbleStartX, centerY - sleeveH / 2 - 3);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.strokeStyle = '#334155';
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-    ctx.restore();
-
-    // Knurling texture on rear of thimble
-    ctx.save();
-    ctx.fillStyle = '#64748B';
-    const knurlX = thimbleStartX + bevelW + 28;
-    const knurlW = thimbleW - bevelW - 38;
-    ctx.fillRect(knurlX, thimbleY + 3, knurlW, thimbleH - 6);
-
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
-    for (let kx = knurlX + 2; kx < knurlX + knurlW - 2; kx += 4) {
-      ctx.fillRect(kx, thimbleY + 3, 1.5, thimbleH - 6);
-    }
-    ctx.restore();
-
-    // Circular Scale Markings on the Bevel Edge of Thimble
-    // 50 divisions total. The division aligned with datum line is csr.
-    const rem = s.gap - Math.floor(s.gap / PITCH) * PITCH;
-    const rawCsr = (rem / LEAST_COUNT) % DIVISIONS;
-    const alignedDiv = Math.round(rawCsr) % DIVISIONS;
-
-    ctx.save();
-    const visDivRange = 14; // Visible divisions above and below center
-    const divPitchPx = (thimbleH * 0.45) / visDivRange;
-
-    for (let offset = -visDivRange; offset <= visDivRange; offset++) {
-      const divNum = Math.floor(((alignedDiv + offset) % DIVISIONS + DIVISIONS) % DIVISIONS);
-      const markY = centerY - offset * divPitchPx;
-
-      if (markY < thimbleY + 6 || markY > thimbleY + thimbleH - 6) continue;
-
-      const isAligned = offset === 0;
-      const isMajor = divNum % 5 === 0;
-      const tickLength = isMajor ? 14 : 8;
-
-      if (isAligned) {
-        // Highlighting aligned division in sky-blue
-        ctx.strokeStyle = '#0EA5E9';
-        ctx.lineWidth = 2.4;
-        ctx.shadowColor = 'rgba(14, 165, 233, 0.8)';
-        ctx.shadowBlur = 8;
-      } else {
-        ctx.strokeStyle = isMajor ? '#0F172A' : '#475569';
-        ctx.lineWidth = isMajor ? 1.2 : 0.8;
-        ctx.shadowBlur = 0;
-      }
-
-      ctx.beginPath();
-      ctx.moveTo(thimbleStartX + 2, markY);
-      ctx.lineTo(thimbleStartX + 2 + tickLength, markY);
-      ctx.stroke();
-
-      if (isMajor) {
-        ctx.fillStyle = isAligned ? '#0EA5E9' : '#0F172A';
-        ctx.font = isAligned
-          ? 'bold 10px "JetBrains Mono", monospace'
-          : '9px "JetBrains Mono", monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(`${divNum}`, thimbleStartX + tickLength + 5, markY + 3);
-      }
-    }
-    ctx.restore();
-
-    // G. Ratchet Stop Knob at the far right
-    const ratchetX = thimbleStartX + thimbleW;
-    const ratchetW = 42;
-    const ratchetH = 38;
-    const ratchetY = centerY - ratchetH / 2;
-
-    ctx.save();
-    const ratchetGrad = ctx.createLinearGradient(ratchetX, ratchetY, ratchetX, ratchetY + ratchetH);
-    ratchetGrad.addColorStop(0, '#F1F5F9');
-    ratchetGrad.addColorStop(0.3, '#CBD5E1');
-    ratchetGrad.addColorStop(0.7, '#64748B');
-    ratchetGrad.addColorStop(1, '#334155');
-
-    ctx.fillStyle = ratchetGrad;
-    ctx.beginPath();
-    ctx.roundRect(ratchetX, ratchetY, ratchetW, ratchetH, [0, 6, 6, 0]);
-    ctx.fill();
-    ctx.strokeStyle = '#334155';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Ratchet knurling ridges
-    ctx.fillStyle = '#475569';
-    for (let rx = ratchetX + 6; rx < ratchetX + ratchetW - 6; rx += 4) {
-      ctx.fillRect(rx, ratchetY + 2, 1.5, ratchetH - 4);
-    }
-
-    // Ratchet Slip Flash (when engaged)
-    if (s.ratchetFlashTimer > 0) {
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.45)';
-      ctx.shadowColor = '#F59E0B';
-      ctx.shadowBlur = 12;
-      ctx.beginPath();
-      ctx.roundRect(ratchetX - 2, ratchetY - 2, ratchetW + 4, ratchetH + 4, 8);
-      ctx.fill();
-    }
-    ctx.restore();
-
-    // ── 5. Circular Magnifier / Zoom Lens ──
-    if (s.zoomLensActive) {
-      const zoomCenterX = thimbleStartX - 10;
-      const zoomCenterY = centerY - 130;
-      const zoomRadius = 70;
-
-      ctx.save();
-      // Drop shadow for floating lens
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.22)';
-      ctx.shadowBlur = 20;
-      ctx.shadowOffsetY = 10;
-
-      // Outer chrome bezel
-      const bezelGrad = ctx.createLinearGradient(
-        zoomCenterX - zoomRadius,
-        zoomCenterY - zoomRadius,
-        zoomCenterX + zoomRadius,
-        zoomCenterY + zoomRadius
-      );
-      bezelGrad.addColorStop(0, '#FFFFFF');
-      bezelGrad.addColorStop(0.5, '#94A3B8');
-      bezelGrad.addColorStop(1, '#334155');
-
-      ctx.fillStyle = bezelGrad;
-      ctx.beginPath();
-      ctx.arc(zoomCenterX, zoomCenterY, zoomRadius + 5, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Glass background
-      ctx.fillStyle = '#FFFFFF';
-      ctx.beginPath();
-      ctx.arc(zoomCenterX, zoomCenterY, zoomRadius, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.clip(); // Clip everything to inside magnifier
-
-      // Magnified datum line
-      ctx.strokeStyle = '#0EA5E9';
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.moveTo(zoomCenterX - zoomRadius, zoomCenterY);
-      ctx.lineTo(zoomCenterX + zoomRadius, zoomCenterY);
-      ctx.stroke();
-
-      // Magnified Sleeve markings on the left half of the lens
-      ctx.fillStyle = '#0F172A';
-      ctx.strokeStyle = '#0F172A';
-      ctx.font = '11px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-
-      const zoomScale = 2.4;
-      const zoomMmPx = pxPerMm * zoomScale;
-
-      const currentMsr = Math.floor(s.gap / PITCH) * PITCH;
-      const sleeveEdgeLensX = zoomCenterX - 2;
-
-      // Draw last 2 visible main scale ticks
-      for (let i = -2; i <= 0; i++) {
-        const val = currentMsr + i * 0.5;
-        if (val < 0) continue;
-        const tickLensX = sleeveEdgeLensX - (currentMsr - val) * 2 * (zoomMmPx / 2);
-
-        const isWholeMm = Math.abs(val - Math.round(val)) < 0.01;
-        ctx.lineWidth = isWholeMm ? 2 : 1.2;
-        ctx.beginPath();
-        if (isWholeMm) {
-          ctx.moveTo(tickLensX, zoomCenterY);
-          ctx.lineTo(tickLensX, zoomCenterY - 24);
-          ctx.stroke();
-          ctx.fillText(`${val}`, tickLensX, zoomCenterY - 28);
-        } else {
-          ctx.moveTo(tickLensX, zoomCenterY);
-          ctx.lineTo(tickLensX, zoomCenterY + 16);
-          ctx.stroke();
-        }
-      }
-
-      // Magnified Thimble circular scale on right half of lens
-      const thimbleEdgeLensX = zoomCenterX + 2;
-      const zoomDivPitch = divPitchPx * zoomScale;
-
-      for (let offset = -5; offset <= 5; offset++) {
-        const divNum = Math.floor(((alignedDiv + offset) % DIVISIONS + DIVISIONS) % DIVISIONS);
-        const markY = zoomCenterY - offset * zoomDivPitch;
-
-        const isAligned = offset === 0;
-        const isMajor = divNum % 5 === 0;
-
-        ctx.strokeStyle = isAligned ? '#0EA5E9' : isMajor ? '#0F172A' : '#64748B';
-        ctx.lineWidth = isAligned ? 3 : isMajor ? 1.8 : 1.0;
-
-        ctx.beginPath();
-        ctx.moveTo(thimbleEdgeLensX, markY);
-        ctx.lineTo(thimbleEdgeLensX + (isMajor ? 26 : 14), markY);
-        ctx.stroke();
-
-        ctx.fillStyle = isAligned ? '#0EA5E9' : '#0F172A';
-        ctx.font = isAligned ? 'bold 12px "JetBrains Mono"' : '10px "JetBrains Mono"';
-        ctx.textAlign = 'left';
-        ctx.fillText(`${divNum}`, thimbleEdgeLensX + 30, markY + 4);
-      }
-
-      // Lens glare reflection
-      const glareGrad = ctx.createLinearGradient(
-        zoomCenterX - zoomRadius,
-        zoomCenterY - zoomRadius,
-        zoomCenterX + zoomRadius,
-        zoomCenterY + zoomRadius
-      );
-      glareGrad.addColorStop(0, 'rgba(255, 255, 255, 0.4)');
-      glareGrad.addColorStop(0.5, 'rgba(255, 255, 255, 0)');
-      glareGrad.addColorStop(1, 'rgba(56, 189, 248, 0.1)');
-      ctx.fillStyle = glareGrad;
-      ctx.beginPath();
-      ctx.arc(zoomCenterX, zoomCenterY, zoomRadius, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.restore();
-
-      // Magnifier connecting line to datum contact point
-      ctx.strokeStyle = 'rgba(14, 165, 233, 0.4)';
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(zoomCenterX, zoomCenterY + zoomRadius + 4);
-      ctx.lineTo(thimbleStartX, centerY);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
-    // ── 6. On-Canvas HUD Badges ──
-    if (s.ratchetEngaged) {
-      ctx.save();
-      ctx.fillStyle = '#FEF3C7';
-      ctx.strokeStyle = '#F59E0B';
-      ctx.lineWidth = 1.5;
-      ctx.shadowColor = 'rgba(245, 158, 11, 0.3)';
-      ctx.shadowBlur = 10;
-      ctx.beginPath();
-      ctx.roundRect(W / 2 - 140, 24, 280, 36, 18);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = '#B45309';
-      ctx.font = 'bold 12px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('⚡ Ratchet engaged — reading locked!', W / 2, 46);
-      ctx.restore();
-    }
-  }, [PITCH, LEAST_COUNT, DIVISIONS]);
-
-  // Animation Loop
-  useEffect(() => {
-    let running = true;
-    const render = () => {
-      if (!running) return;
-      draw();
-      animRef.current = requestAnimationFrame(render);
-    };
-    animRef.current = requestAnimationFrame(render);
-
-    return () => {
-      running = false;
-      cancelAnimationFrame(animRef.current);
-    };
-  }, [draw]);
-
-  // Pointer Drag Handling on Thimble
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const x = (e.clientX - rect.left) * scaleX;
-    const y = (e.clientY - rect.top) * scaleY;
-
-    const s = simState.current;
-    const centerY = canvas.height / 2 - 10;
-    const pxPerMm = 14;
-    const sleeveStartX = 420;
-    const thimbleStartX = sleeveStartX + s.gap * pxPerMm;
-
-    // Click on Lock Lever
-    const lockX = 390;
-    const lockY = centerY - 32;
-    if (Math.hypot(x - lockX, y - lockY) < 22) {
-      s.isLocked = !s.isLocked;
-      syncUI();
+import React, { useRef, useState } from 'react';
+import { Ruler, Search, Cable } from 'lucide-react';
+import {
+  LabShell, Panel, LabButton, ObservationTable, ResultBanner, ReadoutGrid, Readout, LAB_COLORS,
+  LabDefs, Draggable, useSvgPoint, type Pt,
+  AssemblyLayer, useAssembly, SetupChecklist, LabWall, LabTable, type ShelfItem,
+} from '../labkit';
+
+/* ── Instrument model ─────────────────────────────────────────────────────────
+ * Pitch 0.5 mm, 50 circular divisions → LC = 0.5 / 50 = 0.01 mm.
+ * Exact values are integers in LC units (0.01 mm). Reading R = gap + zero error.
+ * The pitch scale has whole-mm marks above the datum line and half-mm marks below.
+ */
+
+type ZeroMode = 'none' | 'positive' | 'negative';
+type Contact = 'none' | 'thimble' | 'ratchet';
+
+const PITCH = 0.5, DIVS = 50, LC = PITCH / DIVS;
+const MAX_S = 11.5;
+const RATCHET_STEP = 0.25; // mm per ratchet click before contact
+const POSITION_VAR = [0, 1, -1, 0, 2, -1, 1];
+const MIN_READINGS = 3, TARGET_READINGS = 5;
+const STEPS = ['Set up apparatus', 'Pitch & least count', 'Zero error (ratchet)', 'Place wire', 'Close with ratchet', 'Read PSR + CSR', `Repeat (${TARGET_READINGS})`, 'Mean d & area'];
+
+const W = 800, H = 560;
+const TABLE_Y = 272;
+const SHELF = { x: 16, y: 468, w: 768, h: 84 };
+const AX = 150, AY = 140, SPX = 14; // anvil face, axis, px per mm
+const SL0 = AX + 12 * SPX + 8, PZ = SL0 + 16; // sleeve start, pitch-scale zero
+const TH_W = 116, TH_R = 34;
+const Z = { x: 24, y: 282, w: 520, h: 166 };
+const ZE_X = Z.x + 320, ZY = Z.y + 92, ZP = 70, ZC = 13; // zoom: thimble edge x, datum y, px/mm, px/division
+const TRAY = { x: 566, y: 282, w: 210, h: 166 };
+const TRAY_PT = { x: TRAY.x + TRAY.w / 2, y: TRAY.y + 96 };
+
+const randInt = (a: number, b: number) => a + Math.floor(Math.random() * (b - a + 1));
+const zeroUnits = (m: ZeroMode) => (m === 'none' ? 0 : m === 'positive' ? randInt(2, 6) : -randInt(2, 6));
+const near = (a: number, b: number, tol = 1e-6) => Math.abs(a - b) < tol;
+const mod = (a: number, n: number) => ((a % n) + n) % n;
+
+interface NumFieldProps { label: string; value: string; onChange: (v: string) => void; placeholder?: string; disabled?: boolean }
+const NumField: React.FC<NumFieldProps> = ({ label, value, onChange, placeholder, disabled }) => (
+  <label className="flex flex-col gap-1 text-xs font-medium" style={{ color: LAB_COLORS.muted }}>
+    {label}
+    <input type="number" inputMode="decimal" step="any" value={value} placeholder={placeholder} disabled={disabled}
+      onChange={e => onChange(e.target.value)}
+      className="w-full rounded-xl px-3 py-2 text-sm border tabular-nums disabled:opacity-50"
+      style={{ borderColor: LAB_COLORS.line, color: LAB_COLORS.navy, fontFamily: 'var(--font-mono)' }} />
+  </label>
+);
+
+/* ── Apparatus shelf ─────────────────────────────────────────────────────── */
+
+const ITEMS: ShelfItem[] = [
+  { id: 'gauge', name: 'Screw gauge', slot: { x: AX - 56, y: AY - 64, w: 470, h: 196 },
+    icon: <g><path d="M-30 -14 V10 Q-30 22 -18 22 H10 Q20 22 20 10 V-4" fill="none" stroke="#1E3A5F" strokeWidth={7} /><rect x={-28} y={-18} width={8} height={6} fill="#9AA5B1" /><rect x={14} y={-22} width={22} height={14} rx={2} fill="#CBD2D9" stroke="#475569" /></g>,
+    hint: 'Rest the screw gauge on the table with the U-frame down and the thimble to the right.' },
+  { id: 'lens', name: 'Magnifying glass', requires: ['gauge'], slot: Z,
+    icon: <g><circle cx={-6} cy={-6} r={15} fill="#E0F2FE" fillOpacity={0.6} stroke="#334E68" strokeWidth={3} /><line x1={5} y1={5} x2={20} y2={20} stroke="#7C2D12" strokeWidth={6} strokeLinecap="round" /></g>,
+    hint: 'Place the magnifying glass on the large outline under the gauge, to read the sleeve and thimble scales.' },
+  { id: 'wire', name: 'Wire sample', slot: TRAY,
+    icon: <path d="M-26 10 C-10 -16 10 16 26 -10" fill="none" stroke="#EA580C" strokeWidth={4} strokeLinecap="round" />,
+    hint: 'Put the wire sample on the table at the right.' },
+];
+const ITEM_IDS = ITEMS.map(i => i.id);
+
+interface Reading { psr: number; csr: number; total: number; corrected: number }
+
+const ScrewGaugeLab: React.FC = () => {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const toSvg = useSvgPoint(svgRef);
+  const drag = useRef<{ y0: number; s0: number; scale: number } | null>(null);
+
+  const [wireUnits, setWireUnits] = useState(() => randInt(40, 95));
+  const [zeroMode, setZeroMode] = useState<ZeroMode>('negative');
+  const [zeUnits, setZeUnits] = useState(() => zeroUnits('negative'));
+  const [s, setS] = useState(2.0);
+  const [turned, setTurned] = useState(0);
+  const [placed, setPlaced] = useState(false);
+  const [contact, setContact] = useState<Contact>('none');
+  const [lcOk, setLcOk] = useState(false);
+  const [zeOk, setZeOk] = useState(false);
+  const [pitchText, setPitchText] = useState('');
+  const [lcText, setLcText] = useState('');
+  const [zeText, setZeText] = useState('');
+  const [psrText, setPsrText] = useState('');
+  const [csrText, setCsrText] = useState('');
+  const [wrong, setWrong] = useState(0);
+  const [readings, setReadings] = useState<Reading[]>([]);
+  const [msg, setMsg] = useState('');
+  const kit = useAssembly(ITEM_IDS);
+  const ready = kit.done;
+
+  const dUnits = wireUnits + POSITION_VAR[readings.length % POSITION_VAR.length];
+  const dNow = dUnits / 100;
+  const minS = placed ? dNow : 0;
+  const atStop = near(s, minS);
+  const ze = zeUnits / 100;
+  const ratchetOk = atStop && contact === 'ratchet';
+  const R = atStop ? (placed ? dUnits : 0) / 100 + ze : s + ze; // mm
+  const rUnits = Math.round(R * 100);
+  const ansPsrUnits = Math.floor(rUnits / DIVS) * DIVS;
+  const ansCsr = rUnits - ansPsrUnits;
+  const done = readings.length >= TARGET_READINGS;
+
+  /* Turning the thimble (drag up/down = roll the drum) */
+  const moveTo = (next: number, via: Contact) => {
+    const clamped = Math.min(MAX_S, Math.max(minS, next));
+    const snapped = clamped < minS + 0.004 ? minS : Math.round(clamped * 1000) / 1000;
+    setTurned(t => t + Math.abs(snapped - s) / PITCH);
+    setS(snapped);
+    setContact(near(snapped, minS) ? (via === 'ratchet' || (contact === 'ratchet' && near(s, minS)) ? 'ratchet' : via) : 'none');
+    if (near(snapped, minS) && via === 'thimble' && !near(s, minS)) setMsg('You tightened with the thimble — that can squeeze the wire. Back off a little and finish with the ratchet.');
+  };
+  const onDown = (scale: number) => (e: React.PointerEvent<SVGGElement>) => {
+    if (!ready) { setMsg('Finish setting up the apparatus first.'); return; }
+    e.currentTarget.setPointerCapture(e.pointerId);
+    drag.current = { y0: toSvg(e.clientX, e.clientY).y, s0: s, scale };
+  };
+  const onMove = (e: React.PointerEvent<SVGGElement>) => {
+    if (!drag.current) return;
+    const dy = toSvg(e.clientX, e.clientY).y - drag.current.y0;
+    moveTo(drag.current.s0 + dy * drag.current.scale, 'thimble');
+  };
+  const onUp = (e: React.PointerEvent<SVGGElement>) => {
+    drag.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+  };
+  const onKey = (e: React.KeyboardEvent<SVGGElement>) => {
+    if (!ready) return;
+    const map: Record<string, number> = { ArrowDown: LC, ArrowUp: -LC, PageDown: PITCH, PageUp: -PITCH };
+    if (map[e.key] !== undefined) { e.preventDefault(); moveTo(s + map[e.key] * (e.shiftKey ? 10 : 1), 'thimble'); }
+  };
+  const ratchet = () => {
+    if (!ready) { setMsg('Finish setting up the apparatus first.'); return; }
+    if (atStop) {
+      setContact('ratchet');
+      setMsg('Click-click — the ratchet slips. Gentle, uniform contact: you can now take the reading.');
       return;
     }
-
-    // Drag on Thimble / Ratchet area
-    if (x >= thimbleStartX - 10 && x <= thimbleStartX + 180 && y >= centerY - 50 && y <= centerY + 50) {
-      s.isDraggingThimble = true;
-      s.dragStartY = y;
-      s.dragStartGap = s.gap;
-      canvas.setPointerCapture(e.pointerId);
-    }
+    moveTo(Math.max(minS, s - RATCHET_STEP), 'ratchet');
+    setMsg('');
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const x = (e.clientX - rect.left) * scaleX;
-    const y = (e.clientY - rect.top) * scaleY;
+  const placeWire = (p: Pt): boolean => {
+    const inGap = p.x > AX - 20 && p.x < AX + s * SPX + 20 && p.y > AY - 90 && p.y < AY + 90;
+    const keyboard = p.x === TRAY_PT.x && p.y === TRAY_PT.y;
+    if (!inGap && !keyboard) return false;
+    if (s < dNow + 0.2) { setMsg('Open the gap first: turn the thimble (drag it downward) so the wire fits.'); return false; }
+    setPlaced(true); setContact('none'); setMsg('');
+    return true;
+  };
 
-    const s = simState.current;
-    if (s.isDraggingThimble && !s.isLocked) {
-      // Upward drag closes spindle (-gap), downward drag opens (+gap)
-      const deltaY = y - s.dragStartY;
-      const mmChange = (deltaY * 0.04); // sensitivity
-      adjustGap(mmChange);
-      s.dragStartY = y;
+  const checkLc = () => {
+    const p = Number(pitchText), l = Number(lcText);
+    if (pitchText !== '' && lcText !== '' && near(p, PITCH, 1e-6) && near(l, LC, 1e-6)) {
+      setLcOk(true); setMsg('Correct: pitch = 0.5 mm per rotation; LC = pitch / 50 = 0.01 mm.');
+    } else setMsg('Watch the thimble edge move along the pitch scale for one full rotation (50 divisions). That distance is the pitch; LC = pitch ÷ 50.');
+  };
+  const checkZe = () => {
+    const v = Number(zeText);
+    if (zeText !== '' && near(v, ze, 0.0005)) {
+      setZeOk(true); setWrong(0); moveTo(2.0, 'thimble'); setContact('none');
+      setMsg(ze === 0 ? 'Correct — no zero error.' : `Correct — zero error = ${ze > 0 ? '+' : ''}${ze.toFixed(2)} mm.`);
     } else {
-      const centerY = canvas.height / 2 - 10;
-      const pxPerMm = 14;
-      const sleeveStartX = 420;
-      const thimbleStartX = sleeveStartX + s.gap * pxPerMm;
-
-      if (x >= thimbleStartX - 10 && x <= thimbleStartX + 180 && y >= centerY - 50 && y <= centerY + 50) {
-        canvas.style.cursor = s.isLocked ? 'not-allowed' : 'ns-resize';
-      } else if (Math.hypot(x - 390, y - (centerY - 32)) < 22) {
-        canvas.style.cursor = 'pointer';
-      } else {
-        canvas.style.cursor = 'default';
-      }
+      setWrong(w => w + 1);
+      setMsg(ze >= 0
+        ? 'If the circular-scale zero is BELOW the datum line, ZE = +(division on datum) × LC.'
+        : 'The circular-scale zero is ABOVE the datum line, so ZE is negative: ZE = −(50 − n) × LC, n = division on the datum line.');
     }
   };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const s = simState.current;
-    if (s.isDraggingThimble) {
-      s.isDraggingThimble = false;
-      const canvas = canvasRef.current;
-      if (canvas && canvas.hasPointerCapture(e.pointerId)) {
-        canvas.releasePointerCapture(e.pointerId);
-      }
+  const checkReading = () => {
+    if (psrText === '' || csrText === '') { setMsg('Enter both the PSR (mm) and the CSR.'); return; }
+    const p = Number(psrText), c = Number(csrText);
+    const psrRight = near(p, ansPsrUnits / 100, 0.0005), csrRight = c === ansCsr;
+    if (!psrRight || !csrRight) {
+      setWrong(w => w + 1);
+      setMsg(!psrRight
+        ? 'PSR is wrong: it is the last visible mark on the sleeve left of the thimble edge — include a half-mm mark (below the datum) if one is uncovered.'
+        : 'CSR is wrong: read the circular-scale division exactly on the datum line.');
+      return;
     }
+    const total = Math.round(p * 100 + c) / 100;
+    const corrected = Math.round((total - ze) * 100) / 100;
+    setReadings(r => [...r, { psr: p, csr: c, total, corrected }]);
+    setPsrText(''); setCsrText(''); setWrong(0);
+    setMsg(`Reading ${readings.length + 1} recorded. The wire has been moved to a new position — open slightly and close with the ratchet again.`);
+    setS(v => v + 0.3); setContact('none');
   };
 
-  // Reset to default gap
-  const resetApp = () => {
-    simState.current.gap = 8.0;
-    simState.current.isLocked = false;
-    simState.current.ratchetEngaged = false;
-    syncUI();
+  const changeZero = (m: ZeroMode) => {
+    setZeroMode(m); setZeUnits(zeroUnits(m)); setZeOk(false); setZeText(''); setPlaced(false);
+    setReadings([]); setWrong(0); setContact('none'); setMsg('');
   };
+  const newWire = () => {
+    setWireUnits(randInt(40, 95)); setPlaced(false); setReadings([]); setS(2.0); setContact('none');
+    setPsrText(''); setCsrText(''); setWrong(0); setMsg('');
+  };
+  const resetAll = () => { setLcOk(false); setPitchText(''); setLcText(''); setTurned(0); changeZero('negative'); newWire(); kit.reset(); };
 
-  // Switch object
-  const selectObject = (key: ObjectKey) => {
-    simState.current.selectedObject = key;
-    simState.current.gap = Math.max(simState.current.gap, OBJECTS[key].trueDiameter + 2.0);
-    simState.current.ratchetEngaged = false;
-    syncUI();
-  };
+  /* Results */
+  const meanD = readings.length ? readings.reduce((a, r) => a + r.corrected, 0) / readings.length : 0;
+  const area = (Math.PI * meanD ** 2) / 4;
+  const trueD = wireUnits / 100;
+  const errPct = trueD ? (Math.abs(meanD - trueD) / trueD) * 100 : 0;
 
-  // Record reading into table
-  const recordObservation = () => {
-    const newRow: ObservationRow = {
-      srNo: observations.length + 1,
-      object: OBJECTS[uiState.selectedObject].label,
-      msr: uiState.msr,
-      csr: uiState.csr,
-      totalReading: uiState.observedReading,
-      correctedReading: uiState.correctedReading,
-    };
-    setObservations(prev => [...prev.slice(-7), newRow]);
-  };
+  const stepIdx = !ready ? 0 : !lcOk ? 1 : !zeOk ? 2 : !placed ? 3 : readings.length >= MIN_READINGS && done ? 8
+    : ratchetOk ? 5 : readings.length > 0 ? 6 : 4;
+  const showHelp = wrong >= 2;
+
+  const hint = (() => {
+    if (!ready) return `Set up your bench: drag the screw gauge, the magnifying glass and the wire sample from the shelf onto their outlines (${kit.count}/${kit.total} placed).`;
+    if (!lcOk) return turned < 1
+      ? 'Turn the thimble one full rotation (drag it up/down, or focus it and use ↑ ↓ / PgUp PgDn) and watch how far its edge moves along the pitch scale.'
+      : 'Now enter the pitch (mm per rotation) and the least count (mm) in the panel.';
+    if (!zeOk) {
+      if (!near(s, 0)) return 'Close the gap: turn the thimble up until nearly closed, then finish with the ratchet (click the ratchet knob).';
+      if (contact !== 'ratchet') return 'Use the ratchet for the final contact — click the ratchet knob until it slips.';
+      return 'Anvil and spindle touching. Is the circular-scale 0 on the datum line? Read the zero error from the zoom lens and enter it (mm, signed).';
+    }
+    if (!placed) return 'Open the gap wider than the wire (drag the thimble down), then drag the wire from the tray into the gap.';
+    if (done) return 'All positions measured — see the mean diameter and cross-sectional area below.';
+    if (!atStop) return 'Turn the thimble up to bring the spindle close to the wire, then click the ratchet until it slips.';
+    if (contact !== 'ratchet') return 'Finish with the ratchet (click it) for gentle contact — never force the thimble.';
+    return showHelp
+      ? 'Help: PSR = last uncovered sleeve mark (top = whole mm, bottom = +0.5 mm). CSR = division on the datum line (highlighted).'
+      : 'Gentle contact made. Read the PSR on the sleeve and the CSR on the thimble (zoom lens), enter them and record.';
+  })();
+
+  /* Drawing values */
+  const edgeX = PZ + R * SPX;
+  const spindleX = AX + s * SPX;
+  const c = mod(R, PITCH) / LC; // circular-scale division on datum (continuous)
+  const zx = (mm: number) => ZE_X + (mm - R) * ZP;
+  const sleeveMarks: number[] = [];
+  for (let m = Math.max(0, Math.floor(R - 5)); m <= Math.ceil(R); m++) sleeveMarks.push(m);
 
   return (
-    <div className="w-full h-full min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col p-4 md:p-6 select-none font-sans">
-      {/* Top Header Bar */}
-      <div className="flex flex-wrap justify-between items-center gap-4 mb-4 px-5 py-3.5 bg-[#111827] border border-sky-500/20 rounded-2xl shadow-xl shadow-sky-950/20">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-sky-500 to-cyan-400 flex items-center justify-center text-slate-950 font-bold text-lg shadow-md shadow-sky-500/30">
-            SG
-          </div>
-          <div>
-            <h1 className="text-xl font-bold bg-gradient-to-r from-sky-400 via-cyan-300 to-blue-400 bg-clip-text text-transparent">
-              Micrometer Screw Gauge (0–25 mm)
-            </h1>
-            <p className="text-xs text-slate-400">
-              Karnataka PUC Physics Practicals • Least Count = 0.01 mm
-            </p>
-          </div>
-        </div>
+    <LabShell
+      title="Screw Gauge — Diameter of a Wire"
+      subtitle="Find the pitch and least count, check zero error with the ratchet, grip the wire gently, read PSR and CSR yourself and compute the mean diameter and cross-sectional area."
+      accent={LAB_COLORS.blue}
+      steps={STEPS}
+      currentStep={stepIdx}
+      hint={hint}
+      onReset={resetAll}
+      bench={
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Screw gauge bench">
+          <LabDefs />
+          <defs>
+            <clipPath id="sg-zoom"><rect x={Z.x} y={Z.y} width={Z.w} height={Z.h} rx={14} /></clipPath>
+            <clipPath id="sg-thimble"><rect x={edgeX} y={AY - TH_R} width={TH_W} height={TH_R * 2} /></clipPath>
+            <linearGradient id="sg-drum" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stopColor="#94A3B8" /><stop offset="0.45" stopColor="#F1F5F9" /><stop offset="1" stopColor="#64748B" />
+            </linearGradient>
+          </defs>
+          <LabWall width={W} height={H} />
+          <LabTable y={TABLE_Y} width={W} height={H - TABLE_Y} />
 
-        {/* Header Live Status Badges */}
-        <div className="flex items-center gap-3 flex-wrap">
-          <div className="px-3.5 py-1.5 bg-slate-900/90 rounded-xl border border-slate-700/60 flex items-center gap-2.5 text-xs">
-            <span className="text-slate-400">Lock:</span>
-            <span className={`font-semibold flex items-center gap-1 ${uiState.isLocked ? 'text-amber-400' : 'text-emerald-400'}`}>
-              {uiState.isLocked ? <Lock size={13} /> : <Unlock size={13} />}
-              {uiState.isLocked ? 'LOCKED' : 'UNLOCKED'}
-            </span>
-          </div>
+          {kit.placed.gauge && <>
 
-          <div className="px-3.5 py-1.5 bg-sky-950/40 rounded-xl border border-sky-500/40 flex items-center gap-2 text-xs">
-            <span className="text-sky-300 font-medium">Reading:</span>
-            <span className="text-cyan-300 font-mono font-bold text-sm">
-              {uiState.correctedReading.toFixed(2)} mm
-            </span>
-          </div>
-        </div>
-      </div>
+          {/* U-frame and anvil */}
+          <g filter="url(#lk-shadow)">
+            <path d={`M${AX - 40} ${AY - 18} V${AY + 70} Q${AX - 40} ${AY + 120} ${AX + 10} ${AY + 120} H${SL0 - 20} Q${SL0 + 20} ${AY + 120} ${SL0 + 20} ${AY + 70} V${AY + 18} H${SL0 - 6} V${AY + 60} Q${SL0 - 6} ${AY + 96} ${SL0 - 40} ${AY + 96} H${AX + 10} Q${AX - 16} ${AY + 96} ${AX - 16} ${AY + 60} V${AY - 18} Z`}
+              fill="#1E3A5F" />
+            <rect x={AX - 30} y={AY - 9} width={30} height={18} fill="url(#lk-metal)" stroke="#64748B" />
+            <text x={AX + 60} y={AY + 113} textAnchor="middle" fontSize={10} fill="#BFDBFE">LC 0.01 mm · pitch 0.5 mm</text>
+          </g>
 
-      {/* Main Simulation Canvas Viewport */}
-      <div className="flex-1 flex flex-col items-center justify-center relative bg-slate-900/60 border border-slate-800 rounded-2xl p-3 overflow-hidden shadow-2xl">
-        <div className="w-full max-w-5xl aspect-[960/480] relative rounded-xl overflow-hidden ring-1 ring-white/10 shadow-2xl bg-white">
-          <canvas
-            ref={canvasRef}
-            width={960}
-            height={480}
-            style={{ width: '100%', height: '100%', touchAction: 'none' }}
-            className="block select-none"
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerLeave={handlePointerUp}
-          />
-        </div>
+          {/* Wire */}
+          {placed && <rect x={AX} y={AY - 70} width={dNow * SPX} height={150} rx={1} fill="#EA580C" stroke="#9A3412" strokeWidth={0.6} />}
 
-        {/* Quick Instructions Overlay */}
-        <div className="w-full max-w-5xl mt-2 px-2 flex justify-between items-center text-xs text-slate-400">
-          <span>💡 Drag the thimble vertically or use fine-tune buttons below. Ratchet slips upon contact.</span>
-          <button
-            onClick={() => {
-              simState.current.zoomLensActive = !simState.current.zoomLensActive;
-              syncUI();
-            }}
-            className="flex items-center gap-1 text-sky-400 hover:text-sky-300 transition-colors"
-          >
-            <ZoomIn size={14} /> {uiState.zoomLensActive ? 'Hide Magnifier' : 'Show Magnifier'}
-          </button>
-        </div>
-      </div>
+          {/* Spindle + sleeve with pitch scale */}
+          <rect x={spindleX} y={AY - 9} width={edgeX - spindleX + 4} height={18} fill="url(#lk-metal)" stroke={atStop ? LAB_COLORS.emerald : '#64748B'} strokeWidth={atStop ? 2 : 1} />
+          <rect x={SL0} y={AY - 17} width={edgeX - SL0 + 2} height={34} fill="#E2E8F0" stroke="#64748B" />
+          <line x1={SL0} x2={edgeX} y1={AY} y2={AY} stroke="#102A43" strokeWidth={0.8} />
+          {Array.from({ length: 25 }, (_, i) => {
+            const x = PZ + i * 0.5 * SPX;
+            if (x > edgeX) return null;
+            const whole = i % 2 === 0;
+            return <line key={i} x1={x} x2={x} y1={AY} y2={whole ? AY - 8 : AY + 8} stroke="#102A43" strokeWidth={0.8} />;
+          })}
 
-      {/* Interactive Controls & Tabbed Dashboard */}
-      <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left Column: Object & Rotation Controls (5 cols) */}
-        <div className="lg:col-span-5 flex flex-col gap-3">
-          {/* Object Selector */}
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-lg">
-            <div className="flex justify-between items-center mb-2.5">
-              <span className="text-xs uppercase tracking-wider text-slate-400 font-bold">Select Specimen</span>
-              <span className="text-xs text-slate-500">True: {OBJECTS[uiState.selectedObject].trueDiameter.toFixed(2)} mm</span>
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              {(Object.keys(OBJECTS) as ObjectKey[]).map(key => {
-                const obj = OBJECTS[key];
-                const isSelected = uiState.selectedObject === key;
+          {/* Thimble: drag vertically to roll the drum */}
+          <g onPointerDown={onDown(0.01)} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onKeyDown={onKey}
+            tabIndex={0} role="slider" aria-label="Thimble: drag up to close, down to open; arrow keys turn one division"
+            aria-valuemin={0} aria-valuemax={MAX_S} aria-valuenow={Number(s.toFixed(2))}
+            className="lab-draggable" style={{ cursor: 'ns-resize', touchAction: 'none', outline: 'none' }}>
+            <rect x={edgeX} y={AY - TH_R} width={TH_W} height={TH_R * 2} rx={4} fill="url(#sg-drum)" stroke="#475569" filter="url(#lk-shadow)" />
+            <g clipPath="url(#sg-thimble)">
+              {Array.from({ length: DIVS }, (_, j) => {
+                const phi = (2 * Math.PI * (j - c)) / DIVS;
+                if (Math.cos(phi) <= 0) return null;
+                const y = AY - TH_R * Math.sin(phi);
+                return <line key={j} x1={edgeX} x2={edgeX + (j % 5 === 0 ? 14 : 8)} y1={y} y2={y} stroke="#102A43" strokeWidth={0.8} />;
+              })}
+              {Array.from({ length: 14 }, (_, k) => (
+                <line key={k} x1={edgeX + 50 + k * 4.5} x2={edgeX + 50 + k * 4.5} y1={AY - TH_R} y2={AY + TH_R} stroke="#475569" strokeOpacity={0.45} />
+              ))}
+            </g>
+            <text x={edgeX + TH_W / 2} y={AY + TH_R + 16} textAnchor="middle" fontSize={10} fill={LAB_COLORS.muted}>thimble ⇅ drag</text>
+          </g>
+
+          {/* Ratchet knob */}
+          <g onClick={ratchet} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ratchet(); } }}
+            tabIndex={0} role="button" aria-label="Ratchet: click to close gently" className="lab-draggable" style={{ cursor: 'pointer', outline: 'none' }}>
+            <rect x={edgeX + TH_W} y={AY - 18} width={14} height={36} fill="url(#lk-metal)" stroke="#64748B" />
+            <rect x={edgeX + TH_W + 14} y={AY - 22} width={34} height={44} rx={6} fill={ratchetOk ? '#D1FAE5' : 'url(#sg-drum)'} stroke={ratchetOk ? LAB_COLORS.emerald : '#475569'} />
+            {[0, 1, 2, 3].map(k => <line key={k} x1={edgeX + TH_W + 20 + k * 7} x2={edgeX + TH_W + 20 + k * 7} y1={AY - 18} y2={AY + 18} stroke="#475569" strokeOpacity={0.5} />)}
+            <text x={edgeX + TH_W + 31} y={AY - 28} textAnchor="middle" fontSize={10} fontWeight={700} fill={LAB_COLORS.blue}>ratchet</text>
+          </g>
+          </>}
+
+          {/* Zoom lens (needs the magnifying glass) */}
+          {kit.placed.lens && <g aria-hidden>
+          <line x1={edgeX + 6} y1={AY + TH_R + 2} x2={ZE_X} y2={Z.y} stroke={LAB_COLORS.teal} strokeDasharray="4 3" strokeOpacity={0.6} />
+            <rect x={Z.x} y={Z.y} width={Z.w} height={Z.h} rx={14} fill="#FFFFFF" stroke={LAB_COLORS.teal} strokeWidth={2} />
+            <g clipPath="url(#sg-zoom)">
+              <rect x={Z.x} y={ZY - 34} width={ZE_X - Z.x} height={68} fill="#E2E8F0" />
+              <line x1={Z.x} x2={ZE_X} y1={ZY} y2={ZY} stroke="#102A43" strokeWidth={1.6} />
+              {sleeveMarks.map(m => (
+                <g key={m}>
+                  {zx(m) <= ZE_X && <line x1={zx(m)} x2={zx(m)} y1={ZY} y2={ZY - 24} stroke="#102A43" strokeWidth={2} />}
+                  {zx(m) <= ZE_X && <text x={zx(m)} y={ZY - 40} textAnchor="middle" fontSize={13} fontWeight={700} fill={LAB_COLORS.navy}>{m}</text>}
+                  {zx(m + 0.5) <= ZE_X && <line x1={zx(m + 0.5)} x2={zx(m + 0.5)} y1={ZY} y2={ZY + 24} stroke="#102A43" strokeWidth={2} />}
+                </g>
+              ))}
+              <rect x={ZE_X} y={Z.y} width={Z.x + Z.w - ZE_X} height={Z.h} fill="url(#sg-drum)" opacity={0.55} />
+              <line x1={ZE_X} x2={ZE_X} y1={Z.y} y2={Z.y + Z.h} stroke="#475569" strokeWidth={2} />
+              {Array.from({ length: 15 }, (_, k) => {
+                const j = Math.floor(c) - 7 + k;
+                const y = ZY + (c - j) * ZC;
+                const hl = showHelp && j === Math.round(c) && (ratchetOk);
+                const lbl = mod(j, DIVS);
                 return (
-                  <button
-                    key={key}
-                    onClick={() => selectObject(key)}
-                    className={`py-2 px-2 rounded-xl text-xs font-semibold transition-all flex flex-col items-center gap-1 ${
-                      isSelected
-                        ? 'bg-sky-500/20 text-sky-300 border border-sky-500/60 shadow-md shadow-sky-950/40'
-                        : 'bg-slate-800/80 text-slate-400 border border-slate-700/50 hover:bg-slate-700/70 hover:text-slate-200'
-                    }`}
-                  >
-                    <span>{obj.label}</span>
-                  </button>
+                  <g key={j}>
+                    <line x1={ZE_X} x2={ZE_X + (lbl % 5 === 0 ? 30 : 18)} y1={y} y2={y} stroke={hl ? LAB_COLORS.emerald : '#102A43'} strokeWidth={hl ? 2.6 : 1.4} />
+                    {lbl % 5 === 0 && <text x={ZE_X + 36} y={y + 4} fontSize={12} fontWeight={700} fill={LAB_COLORS.navy}>{lbl}</text>}
+                  </g>
                 );
               })}
-            </div>
-          </div>
+              <line x1={ZE_X} x2={ZE_X + 70} y1={ZY} y2={ZY} stroke={LAB_COLORS.red} strokeOpacity={0.35} strokeDasharray="2 3" />
+            </g>
+            <text x={Z.x + 12} y={Z.y + 16} fontSize={10} fontWeight={700} fill={LAB_COLORS.teal}>MAGNIFIER · sleeve: mm above, ½ mm below datum</text>
+          </g>}
 
-          {/* Fine Tuning & Rotary Buttons */}
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-lg flex flex-col gap-3">
-            <span className="text-xs uppercase tracking-wider text-slate-400 font-bold">Thimble Rotation & Lock</span>
-            <div className="grid grid-cols-4 gap-2">
-              <button
-                onClick={() => adjustGap(-0.01)}
-                disabled={uiState.isLocked}
-                className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-mono font-bold text-slate-200 disabled:opacity-40"
-              >
-                -1 Div
-              </button>
-              <button
-                onClick={() => adjustGap(-0.05)}
-                disabled={uiState.isLocked}
-                className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-mono font-bold text-slate-200 disabled:opacity-40"
-              >
-                -5 Div
-              </button>
-              <button
-                onClick={() => adjustGap(0.01)}
-                disabled={uiState.isLocked}
-                className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-mono font-bold text-slate-200 disabled:opacity-40"
-              >
-                +1 Div
-              </button>
-              <button
-                onClick={() => adjustGap(0.05)}
-                disabled={uiState.isLocked}
-                className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-mono font-bold text-slate-200 disabled:opacity-40"
-              >
-                +5 Div
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 mt-1">
-              <button
-                onClick={() => {
-                  simState.current.isLocked = !simState.current.isLocked;
-                  syncUI();
-                }}
-                className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border transition-all ${
-                  uiState.isLocked
-                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
-                    : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-                }`}
-              >
-                {uiState.isLocked ? <Lock size={14} /> : <Unlock size={14} />}
-                {uiState.isLocked ? 'Spindle Locked' : 'Spindle Free'}
-              </button>
-
-              <button
-                onClick={resetApp}
-                className="py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 bg-slate-800 text-slate-300 border border-slate-700 hover:bg-rose-950/40 hover:text-rose-300 hover:border-rose-500/50 transition-all"
-              >
-                <RotateCcw size={14} /> Open / Reset
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Center/Right Column: Live Measurements Card & Observation Table (7 cols) */}
-        <div className="lg:col-span-7 flex flex-col gap-3">
-          {/* Readings Card */}
-          <div className="bg-[#111827] border border-sky-500/30 rounded-2xl p-4 shadow-xl">
-            <div className="flex justify-between items-center mb-3">
-              <h3 className="text-xs uppercase tracking-wider text-sky-400 font-bold flex items-center gap-1.5">
-                <span>📊</span> Live Micrometer Readings
-              </h3>
-              <button
-                onClick={recordObservation}
-                className="py-1 px-3 bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold rounded-lg flex items-center gap-1 transition-all shadow-md shadow-sky-500/20"
-              >
-                <CheckCircle2 size={13} /> Record to Table
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-center">
-              {/* Main Scale Reading */}
-              <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
-                <span className="text-[11px] text-slate-400 block mb-1">MSR (mm)</span>
-                <span className="text-base font-mono font-bold text-sky-300">{uiState.msr.toFixed(2)}</span>
-                <span className="text-[10px] text-slate-500 block">linear sleeve</span>
-              </div>
-
-              {/* Circular Scale Reading */}
-              <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
-                <span className="text-[11px] text-slate-400 block mb-1">CSR (Div)</span>
-                <span className="text-base font-mono font-bold text-cyan-300">{uiState.csr}</span>
-                <span className="text-[10px] text-slate-500 block">coinciding div</span>
-              </div>
-
-              {/* Observed Reading */}
-              <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
-                <span className="text-[11px] text-slate-400 block mb-1">Observed (mm)</span>
-                <span className="text-base font-mono font-bold text-emerald-300">
-                  {uiState.observedReading.toFixed(2)}
-                </span>
-                <span className="text-[10px] text-slate-500 block">MSR + (CSR × LC)</span>
-              </div>
-
-              {/* Corrected Reading */}
-              <div className="bg-sky-950/50 border border-sky-500/40 rounded-xl p-2.5">
-                <span className="text-[11px] text-sky-300 font-semibold block mb-1">Corrected (mm)</span>
-                <span className="text-base font-mono font-bold text-sky-200">
-                  {uiState.correctedReading.toFixed(2)}
-                </span>
-                <span className="text-[10px] text-sky-400/80 block">Observed - Error</span>
-              </div>
-            </div>
-
-            {/* Zero Error Correction Setting */}
-            <div className="mt-3 pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="text-slate-400">Zero Error Correction:</span>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    simState.current.zeroErrorDivs = Math.max(-5, simState.current.zeroErrorDivs - 1);
-                    syncUI();
-                  }}
-                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 rounded border border-slate-700 font-mono text-slate-300"
-                >
-                  -
-                </button>
-                <span className="font-mono text-amber-300 font-semibold min-w-[70px] text-center">
-                  {uiState.zeroErrorDivs > 0 ? `+${uiState.zeroErrorDivs}` : uiState.zeroErrorDivs} div ({(uiState.zeroErrorDivs * 0.01).toFixed(2)} mm)
-                </span>
-                <button
-                  onClick={() => {
-                    simState.current.zeroErrorDivs = Math.min(5, simState.current.zeroErrorDivs + 1);
-                    syncUI();
-                  }}
-                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 rounded border border-slate-700 font-mono text-slate-300"
-                >
-                  +
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Tabbed Observation Table & Theory */}
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-lg flex-1">
-            <div className="flex gap-2 border-b border-slate-800 pb-2 mb-3 text-xs">
-              <button
-                onClick={() => setActiveTab('controls')}
-                className={`px-3 py-1 rounded-lg font-semibold transition-all ${
-                  activeTab === 'controls' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Formula & Least Count
-              </button>
-              <button
-                onClick={() => setActiveTab('table')}
-                className={`px-3 py-1 rounded-lg font-semibold transition-all ${
-                  activeTab === 'table' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Observation Table ({observations.length})
-              </button>
-            </div>
-
-            {activeTab === 'controls' ? (
-              <div className="space-y-2 text-xs text-slate-300">
-                <div className="p-2.5 bg-slate-900/80 rounded-xl border border-slate-800 font-mono">
-                  <div className="text-sky-400 font-bold mb-1">📐 Fundamental Formulae:</div>
-                  <div>• Pitch = Distance moved / Number of rotations = 0.5 mm</div>
-                  <div>• Least Count (LC) = Pitch / Total Divisions = 0.5 mm / 50 = 0.01 mm</div>
-                  <div>• Observed Diameter = MSR + (CSR × LC)</div>
-                  <div>• Corrected Diameter = Observed Reading − Zero Error</div>
+          {/* Wire tray */}
+          {kit.placed.wire && <>
+          <rect x={TRAY.x} y={TRAY.y} width={TRAY.w} height={TRAY.h} rx={14} fill="#FFFFFF" stroke={LAB_COLORS.line} />
+          <text x={TRAY.x + 12} y={TRAY.y + 18} fontSize={10} fontWeight={600} fill={LAB_COLORS.muted}>Wire sample</text>
+          {!placed ? (
+            <Draggable svgRef={svgRef} x={TRAY_PT.x} y={TRAY_PT.y} label="Wire: drag into the gap between anvil and spindle" disabled={!zeOk || !ready} onDrop={placeWire}>
+              <path d="M-70 30 C-30 -40 30 40 70 -30" fill="none" stroke="#EA580C" strokeWidth={5} strokeLinecap="round" />
+              <text y={52} textAnchor="middle" fontSize={10} fill={LAB_COLORS.muted}>copper wire</text>
+            </Draggable>
+          ) : <text x={TRAY_PT.x} y={TRAY_PT.y} textAnchor="middle" fontSize={11} fill={LAB_COLORS.faint}>(wire in the gauge)</text>}
+          </>}
+          <AssemblyLayer svgRef={svgRef} items={ITEMS} placed={kit.placed} onPlace={kit.place} onMessage={setMsg} shelf={SHELF} />
+        </svg>
+      }
+      side={
+        <>
+          {!ready && <SetupChecklist items={ITEMS} placed={kit.placed} />}
+          <Panel title="Instrument checks" icon={<Ruler size={14} />}>
+            {!lcOk ? (
+              <>
+                <div className="grid grid-cols-2 gap-2">
+                  <NumField label="Pitch (mm)" value={pitchText} onChange={setPitchText} disabled={turned < 1} />
+                  <NumField label="Least count (mm)" value={lcText} onChange={setLcText} disabled={turned < 1} />
                 </div>
-              </div>
+                <LabButton variant="primary" className="w-full mt-2" onClick={checkLc} disabled={turned < 1}>Check</LabButton>
+              </>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-[11px] text-left">
-                  <thead className="bg-slate-900/90 text-slate-400 border-b border-slate-800">
-                    <tr>
-                      <th className="py-1.5 px-2">#</th>
-                      <th className="py-1.5 px-2">Specimen</th>
-                      <th className="py-1.5 px-2 font-mono">MSR (mm)</th>
-                      <th className="py-1.5 px-2 font-mono">CSR (div)</th>
-                      <th className="py-1.5 px-2 font-mono">Observed (mm)</th>
-                      <th className="py-1.5 px-2 font-mono">Corrected (mm)</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {observations.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="text-center py-4 text-slate-500">
-                          No observations recorded yet. Click "Record to Table" above.
-                        </td>
-                      </tr>
-                    ) : (
-                      observations.map((row) => (
-                        <tr key={row.srNo} className="border-b border-slate-800/60 hover:bg-slate-800/40">
-                          <td className="py-1 px-2 text-slate-400">{row.srNo}</td>
-                          <td className="py-1 px-2 text-sky-300 font-medium">{row.object}</td>
-                          <td className="py-1 px-2 font-mono">{row.msr.toFixed(2)}</td>
-                          <td className="py-1 px-2 font-mono">{row.csr}</td>
-                          <td className="py-1 px-2 font-mono">{row.totalReading.toFixed(2)}</td>
-                          <td className="py-1 px-2 font-mono text-emerald-400 font-bold">
-                            {row.correctedReading.toFixed(2)}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+              <>
+                <div className="grid grid-cols-3 gap-2 mb-2">
+                  {(['none', 'positive', 'negative'] as ZeroMode[]).map(m => (
+                    <LabButton key={m} active={zeroMode === m} onClick={() => changeZero(m)}>{m === 'none' ? 'No ZE' : m === 'positive' ? '+ZE' : '−ZE'}</LabButton>
+                  ))}
+                </div>
+                {!zeOk && (
+                  <div className="flex gap-2 items-end">
+                    <NumField label="Zero error (mm, signed)" value={zeText} onChange={setZeText} placeholder="e.g. −0.03" disabled={!ratchetOk || placed} />
+                    <LabButton variant="primary" onClick={checkZe} disabled={!ratchetOk || placed}>Check</LabButton>
+                  </div>
+                )}
+              </>
             )}
-          </div>
-        </div>
-      </div>
-    </div>
+            <div className="mt-3"><ReadoutGrid>
+              <Readout label="Rotations turned" value={Math.min(99, turned).toFixed(1)} />
+              <Readout label="Zero error" value={zeOk ? `${ze > 0 ? '+' : ''}${ze.toFixed(2)}` : '?'} unit="mm" tone={zeOk ? 'good' : 'default'} />
+            </ReadoutGrid></div>
+          </Panel>
+
+          {zeOk && (
+            <Panel title="Read the wire" icon={<Search size={14} />}>
+              <div className="grid grid-cols-2 gap-2">
+                <NumField label="PSR (mm)" value={psrText} onChange={setPsrText} placeholder="e.g. 0.5" disabled={!ratchetOk || !placed || done} />
+                <NumField label="CSR (division)" value={csrText} onChange={setCsrText} placeholder="0–49" disabled={!ratchetOk || !placed || done} />
+              </div>
+              <div className="grid grid-cols-2 gap-2 mt-2">
+                <LabButton onClick={ratchet}>Ratchet click</LabButton>
+                <LabButton variant="primary" disabled={!ratchetOk || !placed || done} onClick={checkReading}>Record</LabButton>
+              </div>
+              <div className="mt-3"><ReadoutGrid>
+                <Readout label="Contact" value={ratchetOk ? 'Ratchet ✓' : atStop ? 'Forced' : 'Open'} tone={ratchetOk ? 'good' : atStop ? 'bad' : 'warn'} />
+                <Readout label="Readings" value={`${readings.length}/${TARGET_READINGS}`} />
+              </ReadoutGrid></div>
+              <LabButton variant="ghost" className="w-full mt-2" onClick={newWire}><Cable size={14} /> New wire sample</LabButton>
+            </Panel>
+          )}
+          {msg && <p className="text-sm px-1" style={{ color: LAB_COLORS.muted }}>{msg}</p>}
+        </>
+      }
+      bottom={
+        <>
+          {readings.length >= MIN_READINGS && (
+            <ResultBanner title={`Mean diameter d = ${meanD.toFixed(3)} mm`}>
+              <p>Mean of your {readings.length} corrected readings (corrected = total − ZE = total − ({ze > 0 ? '+' : ''}{ze.toFixed(2)}) mm).</p>
+              <p>Cross-sectional area A = πd²/4 = <b>{area.toFixed(4)} mm²</b> = {(area * 1e-6).toExponential(3)} m².</p>
+              <p>True diameter {trueD.toFixed(2)} mm → error {errPct.toFixed(2)} %.{readings.length < TARGET_READINGS && ` Take ${TARGET_READINGS - readings.length} more reading(s) along the wire.`}</p>
+            </ResultBanner>
+          )}
+          <ObservationTable
+            columns={['S.No.', 'PSR (mm)', 'CSR', 'Total Reading (mm)', 'Corrected (mm)']}
+            rows={readings.map((r, i) => [i + 1, r.psr.toFixed(1), r.csr, r.total.toFixed(2), r.corrected.toFixed(2)])}
+            onClear={() => setReadings([])}
+            emptyText="Grip the wire with the ratchet, read PSR and CSR, then press “Record”."
+          />
+        </>
+      }
+    />
   );
-}
+};
+
+export default ScrewGaugeLab;
