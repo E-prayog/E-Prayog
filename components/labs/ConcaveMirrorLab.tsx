@@ -71,7 +71,7 @@ const EyeView: React.FC<EyeViewProps> = ({ eye, onEye, gapCm, m, visible }) => {
   const imgLen = clamp(NEEDLE * m * 14, 18, 86);
   const setFrom = (cx: number, cy: number) => onEye(clamp((toSvg(cx, cy).x - 120) / 90, -1, 1));
   return (
-    <svg ref={ref} viewBox="0 0 240 210" className="w-full h-auto select-none" role="img" aria-label="View into the mirror: check for parallax">
+    <svg ref={ref} viewBox="0 0 240 210" className="w-full h-auto select-none" role="group" aria-label="View into the mirror: check for parallax">
       <rect x={6} y={4} width={228} height={160} rx={8} fill="#0F172A" />
       <ellipse cx={120} cy={84} rx={104} ry={74} fill="#1E293B" stroke="#475569" />
       {visible ? (
@@ -96,7 +96,8 @@ const EyeView: React.FC<EyeViewProps> = ({ eye, onEye, gapCm, m, visible }) => {
         className="lab-draggable" style={{ cursor: drag ? 'grabbing' : 'grab', touchAction: 'none', outline: 'none' }}
         onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); setDrag(true); setFrom(e.clientX, e.clientY); }}
         onPointerMove={e => { if (drag) setFrom(e.clientX, e.clientY); }}
-        onPointerUp={e => { e.currentTarget.releasePointerCapture(e.pointerId); setDrag(false); }}
+        onPointerUp={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); setDrag(false); }}
+        onPointerCancel={() => setDrag(false)} onLostPointerCapture={() => setDrag(false)}
         onKeyDown={e => {
           if (e.key === 'ArrowLeft') { e.preventDefault(); onEye(clamp(eye - 0.2, -1, 1)); }
           if (e.key === 'ArrowRight') { e.preventDefault(); onEye(clamp(eye + 0.2, -1, 1)); }
@@ -189,7 +190,7 @@ export default function ConcaveMirrorLab() {
       return;
     }
     const uu = round1(mirrorRead - a.value + cu), vv = round1(mirrorRead - b.value + cv);
-    if (readings.some(r => Math.abs(r.u - uu) < 1.5)) { setMsg('You already have a reading near this object distance. Move the object needle by at least 2 cm.'); return; }
+    if (readings.some(r => Math.abs(r.u - uu) < 1.5)) { setMsg('You already have a reading near this object distance. Move the object needle by at least 1.5 cm.'); return; }
     setReadings(r => [...r, { obj: a.value, img: b.value, u: uu, v: vv, f: (uu * vv) / (uu + vv) }]);
     setF1(''); setF2(''); setChecked(false);
     setMsg(`Recorded u = −${uu.toFixed(1)} cm, v = −${vv.toFixed(1)} cm. Move the object needle and repeat.`);
@@ -235,7 +236,7 @@ export default function ConcaveMirrorLab() {
       hint={hint}
       onReset={resetAll}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${OB.W} ${OB.H}`} className="w-full h-auto select-none" role="img" aria-label="Optical bench with concave mirror">
+        <svg ref={svgRef} viewBox={`0 0 ${OB.W} ${OB.H}`} className="w-full h-auto select-none" role="group" aria-label="Optical bench with concave mirror">
           <LabDefs />
           <LabWall width={OB.W} height={OB.H} />
           <LabTable y={OB.TABLE_Y} width={OB.W} height={OB.H - OB.TABLE_Y} />

@@ -197,7 +197,7 @@ export function useWiring() {
   const clear = useCallback(() => setWires([]), []);
   const find = useMemo(() => makeNets(wires), [wires]);
   const same = useCallback((a: string, b: string) => find(a) === find(b), [find]);
-  return { wires, add, removeAt, clear, find, same, setWires };
+  return useMemo(() => ({ wires, add, removeAt, clear, find, same, setWires }), [wires, add, removeAt, clear, find, same]);
 }
 
 /** Union-find over wired terminals: find(t) returns a representative of t's net. */

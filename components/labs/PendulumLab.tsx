@@ -192,7 +192,7 @@ const PendulumLab: React.FC = () => {
   };
   const onGripUp = () => { grip.current = null; };
 
-  const canRecord = !!stopped && stopped.n === OSC_TARGET;
+  const canRecord = !!stopped && stopped.n === OSC_TARGET && amp <= SAFE_DEG;
   const record = () => {
     if (!stopped) return;
     const t = Math.round(stopped.t * 100) / 100, T = t / OSC_TARGET;
@@ -232,6 +232,7 @@ const PendulumLab: React.FC = () => {
     if (amp > SAFE_DEG && !s.running && !stopped) return 'Amplitude is above 10°. Press “Stop bob” and release again from a smaller angle.';
     if (!s.running && !stopped) return `Start the stopwatch exactly as the bob crosses the green mean-position mark moving →. Each later → crossing counts one oscillation.`;
     if (s.running) return `Counting… stop the watch exactly when the count reaches ${OSC_TARGET} (${s.count}/${OSC_TARGET}).`;
+    if (stopped && stopped.n === OSC_TARGET && amp > SAFE_DEG) return `This timing was taken at ${amp.toFixed(0)}° amplitude — too large for T = 2π√(L/g). Stop the bob, release it from below 10° and time again.`;
     if (canRecord) return `Time for ${OSC_TARGET} oscillations = ${stopped?.t.toFixed(2)} s. Press “Record reading”.`;
     return 'Reset the stopwatch and time again.';
   })();
@@ -250,7 +251,7 @@ const PendulumLab: React.FC = () => {
       hint={hint}
       onReset={() => { stopBob(); resetWatch(); setReadings([]); setL(100); setMsg(''); kit.reset(); }}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${ready ? BENCH_Y + 26 : H}`} className="w-full h-auto select-none" role="img" aria-label="Simple pendulum bench">
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${ready ? BENCH_Y + 26 : H}`} className="w-full h-auto select-none" role="group" aria-label="Simple pendulum bench">
           <LabDefs />
           <defs>
             <radialGradient id="pd-bob" cx="0.35" cy="0.3"><stop offset="0" stopColor="#E2E8F0" /><stop offset="1" stopColor="#475569" /></radialGradient>

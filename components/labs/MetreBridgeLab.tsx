@@ -294,7 +294,7 @@ export const MetreBridgeLab: React.FC = () => {
       hint={hint}
       onReset={reset}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Metre bridge bench">
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="group" aria-label="Metre bridge bench">
           <LabDefs />
           <LabWall width={W} height={H} />
           <LabTable y={TABLE_Y} width={W} height={H - TABLE_Y} />
@@ -323,7 +323,7 @@ export const MetreBridgeLab: React.FC = () => {
             <g role="slider" tabIndex={0} aria-label="Jockey: drag to slide, click or Enter to tap, arrow keys move 1 mm"
               aria-valuemin={0} aria-valuemax={100} aria-valuenow={jx} className="lab-draggable"
               style={{ cursor: dragRef.current ? 'grabbing' : 'grab', touchAction: 'none', outline: 'none' }}
-              onPointerDown={onJDown} onPointerMove={onJMove} onPointerUp={onJUp} onPointerCancel={onJUp} onKeyDown={onJKey}>
+              onPointerDown={onJDown} onPointerMove={onJMove} onPointerUp={onJUp} onPointerCancel={() => { dragRef.current = null; }} onKeyDown={onJKey}>
               <rect x={cmX(jx) - 14} y={WY - 40} width={28} height={44} fill="transparent" />
               <JockeyShape x={cmX(jx)} y={WY} contact={contact} />
             </g>

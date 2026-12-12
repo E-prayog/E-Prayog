@@ -266,7 +266,7 @@ const VernierCalipersLab: React.FC = () => {
       hint={hint}
       onReset={resetAll}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Vernier calipers bench">
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="group" aria-label="Vernier calipers bench">
           <LabDefs />
           <defs>
             <radialGradient id="vc-ball" cx="0.35" cy="0.3"><stop offset="0" stopColor="#DBEAFE" /><stop offset="1" stopColor={SHAPES.sphere.color} /></radialGradient>

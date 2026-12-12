@@ -4,7 +4,7 @@ import { LAB_COLORS } from '../../labkit';
 
 /* ── Physics ──────────────────────────────────────────────────────────────── */
 
-export const G = 9.8;
+export const G = 9.78; // m/s² (Bengaluru), same as the other mechanics labs
 /** Steel wire, d = 0.50 mm, ρ = 7850 kg/m³ → μ = ρ·πd²/4. */
 export const WIRE_D_MM = 0.5;
 export const MU_NOMINAL = 7850 * Math.PI * (WIRE_D_MM / 2000) ** 2; // ≈ 1.541e-3 kg/m

@@ -232,7 +232,7 @@ export const SonometerLab: React.FC = () => {
       : 'Put the paper rider back on the wire (drag it from the box) near the middle of the vibrating length.';
     if (forkWhere === 'box') return 'The fork has died away. Drag it back to the rubber pad to strike it again.';
     if (forkWhere === 'pad') return 'Now drag the vibrating fork and stand its stem on the sonometer box.';
-    return `Tension T = Mg = ${(HANGER_KG + nMass * SLOT_KG).toFixed(1)} kg × 9.8 = ${T.toFixed(1)} N (add or remove 0.5 kg slotted masses by dragging). Pick a tuning fork from the rack and strike it on the rubber pad.`;
+    return `Tension T = Mg = ${(HANGER_KG + nMass * SLOT_KG).toFixed(1)} kg × 9.78 = ${T.toFixed(1)} N (add or remove 0.5 kg slotted masses by dragging). Pick a tuning fork from the rack and strike it on the rubber pad.`;
   })();
 
   /* ── Drawing helpers ── */
@@ -274,7 +274,7 @@ export const SonometerLab: React.FC = () => {
       hint={hint}
       onReset={reset}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Sonometer on the lab bench"
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="group" aria-label="Sonometer on the lab bench"
           onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={() => setHeld(null)}>
           <LabDefs />
           <LabWall width={W} height={H} />

@@ -172,6 +172,7 @@ const Rheostat: React.FC<{ pos: number; onPos: (p: number) => void; svgRef: Reac
         onPointerDown={e => { if (disabled) return; e.currentTarget.setPointerCapture(e.pointerId); setDrag(true); }}
         onPointerMove={e => { if (drag) setFrom(e.clientX, e.clientY); }}
         onPointerUp={e => { setDrag(false); if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); }}
+        onPointerCancel={() => setDrag(false)} onLostPointerCapture={() => setDrag(false)}
         onKeyDown={e => {
           if (disabled) return;
           const d = e.key === 'ArrowRight' ? 0.01 : e.key === 'ArrowLeft' ? -0.01 : 0;
@@ -295,7 +296,7 @@ export default function OhmsLawLab() {
       hint={hint}
       onReset={reset}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Ohm's law bench: eliminator, key, rheostat, ammeter, voltmeter and resistance coil">
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="group" aria-label="Ohm's law bench: eliminator, key, rheostat, ammeter, voltmeter and resistance coil">
           <LabDefs />
           <LabWall width={W} height={H} />
           {/* Meter shelf */}

@@ -84,7 +84,7 @@ export const PotentiometerLab: React.FC = () => {
   const [lInput, setLInput] = useState('');
   const [rows, setRows] = useState<Row[]>([]);
   const [msg, setMsg] = useState('');
-  const jDrag = useRef<{ moved: boolean } | null>(null);
+  const jDrag = useRef<{ moved: boolean; off: { x: number; y: number } } | null>(null);
   const rDrag = useRef(false);
 
   const placed = kit.done;
@@ -166,12 +166,14 @@ export const PotentiometerLab: React.FC = () => {
   /* Jockey: drag to slide (lifted), click to tap */
   const onJDown = (e: React.PointerEvent<SVGGElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
-    jDrag.current = { moved: false };
+    const p = toSvg(e.clientX, e.clientY), c = lToPoint(l);
+    jDrag.current = { moved: false, off: { x: p.x - c.x, y: p.y - c.y } };
     press(false);
   };
   const onJMove = (e: React.PointerEvent<SVGGElement>) => {
     if (!jDrag.current) return;
-    const nl = pointToL(toSvg(e.clientX, e.clientY));
+    const p = toSvg(e.clientX, e.clientY), o = jDrag.current.off;
+    const nl = pointToL({ x: p.x - o.x, y: p.y - o.y });
     if (Math.abs(nl - l) >= 0.1) { jDrag.current.moved = true; setL(nl); }
   };
   const onJUp = () => { const d = jDrag.current; jDrag.current = null; if (d && !d.moved) doTap(); };
@@ -249,7 +251,7 @@ export const PotentiometerLab: React.FC = () => {
       hint={hint}
       onReset={reset}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Potentiometer bench">
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="group" aria-label="Potentiometer bench">
           <LabDefs />
           <LabWall width={W} height={H} />
           <LabTable y={POT.TABLE_Y} width={W} height={H - POT.TABLE_Y} />
@@ -267,7 +269,7 @@ export const PotentiometerLab: React.FC = () => {
             <g role="slider" tabIndex={0} aria-label="Jockey: drag along the wires, click or Enter to tap, arrow keys move 1 mm"
               aria-valuemin={0} aria-valuemax={1000} aria-valuenow={l} className="lab-draggable"
               style={{ cursor: 'grab', touchAction: 'none', outline: 'none' }}
-              onPointerDown={onJDown} onPointerMove={onJMove} onPointerUp={onJUp} onPointerCancel={onJUp} onKeyDown={onJKey}>
+              onPointerDown={onJDown} onPointerMove={onJMove} onPointerUp={onJUp} onPointerCancel={() => { jDrag.current = null; }} onKeyDown={onJKey}>
               <rect x={jp.x - 14} y={jp.y - 40} width={28} height={44} fill="transparent" />
               <JockeyShape x={jp.x} y={jp.y} contact={contact} />
             </g>

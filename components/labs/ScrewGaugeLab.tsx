@@ -245,7 +245,7 @@ const ScrewGaugeLab: React.FC = () => {
       hint={hint}
       onReset={resetAll}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Screw gauge bench">
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="group" aria-label="Screw gauge bench">
           <LabDefs />
           <defs>
             <clipPath id="sg-zoom"><rect x={Z.x} y={Z.y} width={Z.w} height={Z.h} rx={14} /></clipPath>

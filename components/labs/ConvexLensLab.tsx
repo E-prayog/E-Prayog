@@ -175,7 +175,7 @@ const ConvexLensLab: React.FC = () => {
       return;
     }
     const uu = round1(lensRead - a.value + cu), vv = round1(b.value - lensRead + cv);
-    if (readings.some(r => Math.abs(r.u - uu) < 1.5)) { setMsg('You already have a reading near this object distance. Move the candle by at least 2 cm.'); return; }
+    if (readings.some(r => Math.abs(r.u - uu) < 1.5)) { setMsg('You already have a reading near this object distance. Move the candle by at least 1.5 cm.'); return; }
     setReadings(r => [...r, { candle: a.value, screen: b.value, u: uu, v: vv, f: (uu * vv) / (uu + vv) }]);
     setF1(''); setF2('');
     setMsg(`Recorded u = −${uu.toFixed(1)} cm, v = +${vv.toFixed(1)} cm. Move the candle to a new position and focus again.`);
@@ -220,7 +220,7 @@ const ConvexLensLab: React.FC = () => {
       hint={hint}
       onReset={resetAll}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${OB.W} ${OB.H}`} className="w-full h-auto select-none" role="img" aria-label="Optical bench with convex lens">
+        <svg ref={svgRef} viewBox={`0 0 ${OB.W} ${OB.H}`} className="w-full h-auto select-none" role="group" aria-label="Optical bench with convex lens">
           <LabDefs />
           <LabWall width={OB.W} height={OB.H} />
           <LabTable y={OB.TABLE_Y} width={OB.W} height={OB.H - OB.TABLE_Y} />

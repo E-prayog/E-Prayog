@@ -163,6 +163,7 @@ function Supply({ volts, onSet, svgRef, disabled }: SupplyProps) {
           if (Math.abs(a - angle) < 90) setFromAngle(a);
         }}
         onPointerUp={e => { drag.current = null; if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); }}
+        onPointerCancel={() => { drag.current = null; }} onLostPointerCapture={() => { drag.current = null; }}
         onKeyDown={e => {
           if (disabled) return;
           const d = e.key === 'ArrowUp' || e.key === 'ArrowRight' ? 0.05 : e.key === 'ArrowDown' || e.key === 'ArrowLeft' ? -0.05
@@ -306,7 +307,7 @@ const ZenerDiodeLab: React.FC = () => {
     if (entry[0].trim() === '' || entry[1].trim() === '' || Number.isNaN(v) || Number.isNaN(i)) { setMsg('Type both readings: V in volts and I in mA.'); return; }
     if (Math.abs(v - shownV) > divValue(vSpec) / 2 + 1e-6) { setMsg(`Voltmeter reading is off. On the ${vRange} V range 1 small division = ${divValue(vSpec)} V — use the magnifier.`); return; }
     if (Math.abs(i - shownI) > divValue(MA) / 2 + 1e-6) { setMsg('Milliammeter reading is off. 1 small division = 1 mA — read to the nearest division.'); return; }
-    if (rows.some(r => r.bias === bias && Math.abs(r.supply - supply) < 0.05)) { setMsg('You already recorded at this supply setting. Turn the knob to a new voltage.'); return; }
+    if (rows.some(r => r.bias === bias && Math.abs(r.supply - supply) < 0.025)) { setMsg('You already recorded at this supply setting. Turn the knob to a new voltage.'); return; }
     setRows(r => [...r, { bias, supply, v, i }]);
     setEntry(['', '']);
     setMsg(`Reading ${rows.length + 1} recorded (${bias} bias).`);
@@ -327,6 +328,10 @@ const ZenerDiodeLab: React.FC = () => {
         : reversed ? 'A needle kicked backwards — that meter is wired the wrong way round. Turn the supply to 0 and swap its leads.'
           : supply === 0 && rows.length === 0
             ? (zeroA !== 0 ? 'First check the milliammeter: its needle is not on zero. Turn its zero screw (↺ ↻), then raise the supply.' : `Diode in ${bias} bias through ${res} Ω. Drag the supply knob clockwise (or focus it and press ↑) to apply voltage.`)
+            : rev.length >= 8 && !brk && bias === 'reverse'
+              ? 'You have 8+ reverse readings, but fewer than 2 are past breakdown (I ≥ 3 mA). Raise the supply further and record a few readings in the steep part of the curve.'
+            : fwd.length >= 4 && !knee && bias === 'forward'
+              ? 'You have 4+ forward readings, but fewer than 2 are above 5 mA. Raise the supply a little more and record readings in the steep part to find the knee.'
             : brk && bias === 'reverse' && !knee
               ? 'Reverse characteristic done. Turn the supply to 0 V and rewire the diode the other way round (forward bias), use the 1 V voltmeter range.'
               : bias === 'reverse' && op.i < 1
@@ -345,7 +350,7 @@ const ZenerDiodeLab: React.FC = () => {
       hint={hint}
       onReset={() => { kit.reset(); wiring.clear(); reset(); }}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Zener diode bench: DC supply, series resistor, Zener diode, milliammeter and voltmeter">
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="group" aria-label="Zener diode bench: DC supply, series resistor, Zener diode, milliammeter and voltmeter">
           <LabDefs />
           <LabWall width={W} height={H} />
           <rect x={575} y={337} width={440} height={10} rx={2} fill="url(#lk-wood)" stroke="#8B6F4E" />

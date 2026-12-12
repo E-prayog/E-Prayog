@@ -72,5 +72,5 @@ body {
 .lab-range:focus-visible { box-shadow: 0 0 0 3px rgba(8, 127, 91, 0.3); }
 .lab-btn:not(:disabled):hover { transform: translateY(-1px); box-shadow: 0 4px 12px -4px rgba(16, 42, 67, 0.2); }
 .lab-btn:not(:disabled):active { transform: translateY(0); }
-.lab-btn:focus-visible, .lab-draggable:focus-visible { outline: 3px solid rgba(8, 127, 91, 0.45); outline-offset: 2px; }
+.lab-btn:focus-visible, .lab-draggable:focus-visible { outline: 3px solid rgba(8, 127, 91, 0.55) !important; outline-offset: 2px; }
 .lab-draggable:hover { filter: brightness(1.04); }

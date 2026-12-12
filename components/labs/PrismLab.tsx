@@ -199,9 +199,9 @@ const PrismLab: React.FC = () => {
       hint={hint}
       onReset={reset}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Drawing board with glass prism, pins and protractor"
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="group" aria-label="Drawing board with glass prism, pins and protractor"
           onPointerMove={e => { if (aiming) aimAt(toSvg(e.clientX, e.clientY)); }}
-          onPointerUp={() => setAiming(false)}>
+          onPointerUp={() => setAiming(false)} onPointerCancel={() => setAiming(false)}>
           <LabDefs />
           <LabWall width={W} height={H} />
           <LabTable y={BOARD.y + BOARD.h + 4} width={W} height={H - BOARD.y - BOARD.h - 4} />
@@ -246,7 +246,7 @@ const PrismLab: React.FC = () => {
               {phase === 'incident' && (
                 <g role="slider" tabIndex={0} aria-label={`Incident ray, angle of incidence ${i} degrees`} aria-valuenow={i} aria-valuemin={20} aria-valuemax={85}
                   className="lab-draggable" style={{ cursor: 'grab', touchAction: 'none', outline: 'none' }}
-                  onPointerDown={e => { e.stopPropagation(); setAiming(true); }}
+                  onPointerDown={e => { e.stopPropagation(); e.currentTarget.setPointerCapture(e.pointerId); setAiming(true); }}
                   onKeyDown={e => {
                     if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); setI(v => clamp(v + 1, 20, 85)); }
                     if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); setI(v => clamp(v - 1, 20, 85)); }

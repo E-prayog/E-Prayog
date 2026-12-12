@@ -336,7 +336,7 @@ const HookesLawLab: React.FC = () => {
       hint={hint}
       onReset={() => { reset(); kit.reset(); setEyeY(SC_TOP + 30); }}
       bench={
-        <svg ref={svgRef} viewBox={`0 0 ${W} ${ready ? BENCH_Y + 30 : H}`} className="w-full h-auto select-none" role="img" aria-label="Spring hanging beside a vertical metre scale with a box of slotted masses">
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${ready ? BENCH_Y + 30 : H}`} className="w-full h-auto select-none" role="group" aria-label="Spring hanging beside a vertical metre scale with a box of slotted masses">
           <LabDefs />
           <LabWall width={W} height={H} />
           <LabTable y={BENCH_Y} width={W} height={H - BENCH_Y} />
