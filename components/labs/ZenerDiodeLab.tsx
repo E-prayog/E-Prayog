@@ -1,806 +1,432 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { RotateCcw, Plus, Trash2, Activity, Zap, Sparkles, Sliders } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Gauge, Zap } from 'lucide-react';
+import {
+  LabShell, Panel, LabButton, ObservationTable, ResultBanner, ReadoutGrid, Readout, LAB_COLORS,
+  LabDefs, useSvgPoint, AssemblyLayer, useAssembly, SetupChecklist, LabWall, LabTable, WiringLayer, useWiring,
+  seriesLoop, seeded, type ShelfItem, type Terminal, type WireT,
+} from '../labkit';
+import { ScaledMeter, scaledPosts, MeterLoupe, ReadingEntry, divValue, type MeterSpec } from './physics/circuitKit';
 
-interface ZenerModel {
-  name: string;
-  vz: number; // Zener breakdown voltage (V)
-  rz: number; // Dynamic resistance in breakdown (Ohms)
-  vf: number; // Forward knee voltage (V)
-  rf: number; // Forward dynamic resistance (Ohms)
-  pMax: number; // Max power dissipation (W)
+/* ── Device model ─────────────────────────────────────────────────────────────
+ * Silicon Zener: forward I = Is(e^{V/nVt} − 1) (knee ≈ 0.7 V); reverse: µA leakage
+ * up to the knee, then a soft breakdown with dynamic resistance r_z (smooth-max).
+ * The student's diode has V_Z within ±2 % of its rating.
+ * Circuit: supply Vs → protective R → milliammeter (2 Ω) → diode, voltmeter
+ * (1000 Ω/V) across the diode. The milliammeter also carries the voltmeter current
+ * (V/Rv) — the usual loading error, visible on the 1 V range near the knee.
+ * Meters: mA 0–50, 50 div (1 mA/div); voltmeter 0–1 V (0.02 V/div) or 0–10 V (0.2 V/div).
+ */
+
+type Bias = 'reverse' | 'forward';
+type ZenerId = 'z51' | 'z62';
+interface ZenerInfo { id: ZenerId; part: string; nominal: number; rz: number }
+
+const ZENERS: Record<ZenerId, ZenerInfo> = {
+  z51: { id: 'z51', part: '1N4733A', nominal: 5.1, rz: 7 },
+  z62: { id: 'z62', part: '1N4735A', nominal: 6.2, rz: 5 },
+};
+const SUPPLY_MAX = 15, IS = 1e-9, N_VT = 0.052, LEAK = 2e-6, KNEE = 0.06, R_MA = 2, OHM_PER_V = 1000;
+const RESISTORS = [220, 470] as const;
+const MA: MeterSpec = { symbol: 'mA', range: 50, divisions: 50, labelEvery: 10 };
+const V10: MeterSpec = { symbol: 'V', range: 10, divisions: 50, labelEvery: 10 };
+const V1: MeterSpec = { symbol: 'V', range: 1, divisions: 50, labelEvery: 10 };
+const STEPS = ['Set up apparatus', 'Wire the circuit', 'Raise supply in steps', 'Read V and mA', 'Record ≥ 8 reverse', 'Rewire: forward bias', 'Find V_Z and knee'];
+
+function diodeCurrent(v: number, bias: Bias, vz: number, rz: number): number {
+  if (bias === 'forward') return IS * (Math.exp(v / N_VT) - 1);
+  return LEAK * (v / vz) + (KNEE / rz) * Math.log1p(Math.exp((v - vz) / KNEE));
 }
 
-const ZENER_MODELS: ZenerModel[] = [
-  { name: '1N4734A (5.6V, 1W)', vz: 5.6, rz: 7, vf: 0.7, rf: 5, pMax: 1.0 },
-  { name: '1N4728A (3.3V, 1W)', vz: 3.3, rz: 10, vf: 0.7, rf: 5, pMax: 1.0 },
-  { name: '1N4736A (6.8V, 1W)', vz: 6.8, rz: 8, vf: 0.7, rf: 5, pMax: 1.0 },
-  { name: '1N4739A (9.1V, 1W)', vz: 9.1, rz: 12, vf: 0.7, rf: 5, pMax: 1.0 }
+/** Solve Vs = V + (I_d(V) + V/Rv)·(R + R_mA) by bisection. Returns diode V (V) and meter current (mA). */
+function operatingPoint(vs: number, r: number, rv: number, bias: Bias, vz: number, rz: number): { v: number; i: number } {
+  let lo = 0, hi = vs;
+  for (let k = 0; k < 60; k++) {
+    const mid = (lo + hi) / 2;
+    if (mid + (diodeCurrent(mid, bias, vz, rz) + mid / rv) * (r + R_MA) > vs) hi = mid; else lo = mid;
+  }
+  return { v: lo, i: (diodeCurrent(lo, bias, vz, rz) + lo / rv) * 1000 };
+}
+
+/* ── Bench geometry ───────────────────────────────────────────────────────── */
+
+const W = 1020, H = 620, TABLE_Y = 440;
+const SHELF = { x: 16, y: H - 98, w: W - 32, h: 88 };
+const MS = 1.55, AM_C = { x: 685, y: 250 }, VM_C = { x: 905, y: 250 };
+const KNOB = { x: 108, y: 394, r: 26 };
+const amPost = scaledPosts(AM_C.x, AM_C.y, MS), vmPost = scaledPosts(VM_C.x, VM_C.y, MS);
+
+const TERMINALS: (Terminal & { item: string })[] = [
+  { id: 'S+', x: 196, y: 330, polarity: '+', label: '+', item: 'supply' },
+  { id: 'S-', x: 196, y: 414, polarity: '-', label: '−', item: 'supply' },
+  { id: 'R1', x: 262, y: 424, label: 'R', item: 'res' },
+  { id: 'R2', x: 368, y: 424, label: 'R', item: 'res' },
+  { id: 'DA', x: 432, y: 420, label: 'p (A)', item: 'zener' },
+  { id: 'DK', x: 548, y: 420, label: 'n (K)', item: 'zener' },
+  { id: 'A+', ...amPost.plus, polarity: '+', item: 'ma' },
+  { id: 'A-', ...amPost.minus, polarity: '-', item: 'ma' },
+  { id: 'V+', ...vmPost.plus, polarity: '+', item: 'volt' },
+  { id: 'V-', ...vmPost.minus, polarity: '-', item: 'volt' },
 ];
 
-interface ZenerObservation {
-  srNo: number;
-  biasMode: 'Forward' | 'Reverse';
-  inputVoltage: number; // Vin (V)
-  diodeVoltage: number; // Vz / Vf (V)
-  diodeCurrent: number; // I (mA)
-  powerDissipation: number; // mW
-  status: string;
+const meterIcon = (sym: string) => (
+  <g><rect x={-22} y={-18} width={44} height={36} rx={5} fill="#1F2937" /><text y={5} textAnchor="middle" fontSize={sym.length > 1 ? 11 : 14} fontWeight={800} fill="#FFFBEB">{sym}</text></g>
+);
+const ITEMS: ShelfItem[] = [
+  { id: 'supply', name: 'DC supply 0–15 V', slot: { x: 24, y: 276, w: 192, h: 166 },
+    icon: <g><rect x={-26} y={-20} width={52} height={40} rx={4} fill="#E2E8F0" stroke="#64748B" /><rect x={-18} y={-14} width={26} height={10} fill="#0B1F33" /><circle cx={-6} cy={9} r={7} fill="#243B53" /></g>,
+    hint: 'The DC power supply goes at the left end of the table.' },
+  { id: 'res', name: 'Series resistor', slot: { x: 244, y: 404, w: 142, h: 38 },
+    icon: <g><rect x={-24} y={-6} width={48} height={12} rx={5} fill="#E9D8C4" stroke="#8B6F4E" /><rect x={-12} y={-6} width={4} height={12} fill="#DC2626" /><rect x={-4} y={-6} width={4} height={12} fill="#DC2626" /></g>,
+    hint: 'The protective resistor board sits on the table between the supply and the diode.' },
+  { id: 'zener', name: 'Zener diode', slot: { x: 414, y: 398, w: 152, h: 44 },
+    icon: <g><rect x={-26} y={4} width={52} height={10} fill="#C08457" /><rect x={-10} y={-6} width={20} height={10} rx={3} fill="#F97316" /><rect x={5} y={-6} width={3} height={10} fill="#111827" /></g>,
+    hint: 'Put the Zener diode mount on the table, right of the resistor.' },
+  { id: 'ma', name: 'Milliammeter', slot: { x: 580, y: 158, w: 212, h: 182 }, icon: meterIcon('mA'),
+    hint: 'Stand the milliammeter on the meter shelf (left position).' },
+  { id: 'volt', name: 'Voltmeter', slot: { x: 800, y: 158, w: 212, h: 182 }, icon: meterIcon('V'),
+    hint: 'Stand the voltmeter on the meter shelf (right position).' },
+];
+const ITEM_IDS = ITEMS.map(i => i.id);
+
+/* ── Circuit checking ─────────────────────────────────────────────────────── */
+
+interface Analysis { ok: boolean; msg: string; bias: Bias; ammSign: number; voltSign: number }
+
+function analyse(wires: WireT[], find: (t: string) => string): Analysis {
+  const fail = (msg: string): Analysis => ({ ok: false, msg, bias: 'reverse', ammSign: 1, voltSign: 1 });
+  const same = (a: string, b: string) => find(a) === find(b);
+  const wired = (t: string) => wires.some(w => w[0] === t || w[1] === t);
+  if (wires.length === 0) return fail('Wire the circuit (click a terminal, then another): supply + → resistor → milliammeter (+ → −) → diode → supply −. Then the voltmeter across the diode. For reverse bias the diode’s n-side (cathode, K) must face the + side.');
+  if (same('S+', 'S-')) return fail('Short circuit across the supply! Remove the wire joining + and −.');
+  if ((same('S+', 'A+') && same('S-', 'A-')) || (same('S+', 'A-') && same('S-', 'A+')))
+    return fail('The milliammeter is connected straight across the supply — that would burn it out. It must be in series.');
+  if (same('DA', 'DK')) return fail('The diode is shorted by a wire. Remove it.');
+  if (same('R1', 'R2')) return fail('The protective resistor is shorted. Without it nothing limits the current once the Zener breaks down.');
+  if ((same('A+', 'DA') && same('A-', 'DK')) || (same('A+', 'DK') && same('A-', 'DA')))
+    return fail('The milliammeter is in parallel with the diode. It must be in series so it carries the diode current.');
+
+  const noR = seriesLoop(find, [{ id: 's', a: 'S-', b: 'S+' }, { id: 'a', a: 'A+', b: 'A-' }, { id: 'd', a: 'DA', b: 'DK' }]);
+  if (noR) return fail('Never connect the Zener straight to the supply — put the protective resistor in series, or the diode overheats at breakdown.');
+  const loop = seriesLoop(find, [
+    { id: 'supply', a: 'S-', b: 'S+' }, { id: 'res', a: 'R1', b: 'R2' }, { id: 'ma', a: 'A+', b: 'A-' }, { id: 'diode', a: 'DA', b: 'DK' },
+  ]);
+  if (!loop) {
+    const loose = ['S+', 'S-', 'R1', 'R2', 'A+', 'A-', 'DA', 'DK'].filter(t => !wired(t));
+    return fail(loose.length
+      ? `The series loop is not closed — ${loose.join(', ')} still need${loose.length > 1 ? '' : 's'} a wire.`
+      : 'The wires do not form one loop. Follow it: supply + → resistor → milliammeter → diode → supply −; each junction joins exactly two of these.');
+  }
+  const across = (same('V+', 'DA') && same('V-', 'DK')) || (same('V+', 'DK') && same('V-', 'DA'));
+  if (!across) {
+    return fail(wired('V+') || wired('V-')
+      ? 'Connect the voltmeter directly across the diode’s two terminals (A and K) — not across the resistor or the meter.'
+      : 'Series loop complete. Now connect the voltmeter across the diode.');
+  }
+  const d = loop.find(p => p.id === 'diode'), a = loop.find(p => p.id === 'ma');
+  const bias: Bias = d?.forward ? 'forward' : 'reverse';
+  const high = bias === 'forward' ? 'DA' : 'DK';
+  return { ok: true, msg: '', bias, ammSign: a?.forward ? 1 : -1, voltSign: same('V+', high) ? 1 : -1 };
 }
 
-export const ZenerDiodeLab: React.FC = () => {
-  const circuitCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const graphCanvasRef = useRef<HTMLCanvasElement | null>(null);
+/* ── Apparatus drawings ───────────────────────────────────────────────────── */
 
-  // States
-  const [selectedModelIdx, setSelectedModelIdx] = useState<number>(0);
-  const [biasMode, setBiasMode] = useState<'forward' | 'reverse'>('reverse');
-  const [inputVoltage, setInputVoltage] = useState<number>(0.0); // 0 to 15 V
-  const [seriesResistor, setSeriesResistor] = useState<number>(220); // Ohms (100 to 1000)
-  const [observationTable, setObservationTable] = useState<ZenerObservation[]>([]);
+interface SupplyProps { volts: number; onSet: (v: number) => void; svgRef: React.RefObject<SVGSVGElement | null>; disabled: boolean }
 
-  const activeModel = ZENER_MODELS[selectedModelIdx];
+/** DC power supply with a drag-to-rotate voltage knob (270° travel). */
+function Supply({ volts, onSet, svgRef, disabled }: SupplyProps) {
+  const toSvg = useSvgPoint(svgRef);
+  const drag = useRef<number | null>(null);
+  const angle = -135 + (volts / SUPPLY_MAX) * 270;
+  const angleAt = (cx: number, cy: number) => {
+    const p = toSvg(cx, cy);
+    return (Math.atan2(p.x - KNOB.x, -(p.y - KNOB.y)) * 180) / Math.PI;
+  };
+  const setFromAngle = (a: number) => onSet(Math.round(((Math.max(-135, Math.min(135, a)) + 135) / 270) * SUPPLY_MAX * 20) / 20);
+  return (
+    <g>
+      <rect x={30} y={282} width={180} height={158} rx={10} fill="#E2E8F0" stroke="#64748B" filter="url(#lk-shadow)" />
+      <text x={112} y={300} textAnchor="middle" fontSize={10.5} fontWeight={700} fill={LAB_COLORS.navy}>DC Power Supply 0–15 V</text>
+      <rect x={58} y={308} width={100} height={30} rx={4} fill="#0B1F33" />
+      <text x={108} y={330} textAnchor="middle" fontSize={17} fontFamily="monospace" fill="#5EEAD4">{volts.toFixed(1)} V</text>
+      {Array.from({ length: 16 }).map((_, k) => {
+        const a = ((-135 + k * 18) * Math.PI) / 180;
+        return <line key={k} x1={KNOB.x + 31 * Math.sin(a)} y1={KNOB.y - 31 * Math.cos(a)} x2={KNOB.x + 36 * Math.sin(a)} y2={KNOB.y - 36 * Math.cos(a)} stroke="#334E68" strokeWidth={k % 5 === 0 ? 1.6 : 0.8} />;
+      })}
+      <g role="slider" tabIndex={disabled ? -1 : 0} aria-label="Supply voltage knob" aria-valuemin={0} aria-valuemax={SUPPLY_MAX} aria-valuenow={volts}
+        aria-valuetext={`${volts.toFixed(2)} volts`} style={{ cursor: disabled ? 'not-allowed' : 'grab', touchAction: 'none', outline: 'none' }} className="lab-draggable"
+        onPointerDown={e => { if (disabled) return; e.currentTarget.setPointerCapture(e.pointerId); drag.current = angleAt(e.clientX, e.clientY) - angle; }}
+        onPointerMove={e => {
+          if (drag.current === null) return;
+          let a = angleAt(e.clientX, e.clientY) - drag.current;
+          if (a - angle > 180) a -= 360;
+          if (angle - a > 180) a += 360;
+          if (Math.abs(a - angle) < 90) setFromAngle(a);
+        }}
+        onPointerUp={e => { drag.current = null; if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); }}
+        onKeyDown={e => {
+          if (disabled) return;
+          const d = e.key === 'ArrowUp' || e.key === 'ArrowRight' ? 0.05 : e.key === 'ArrowDown' || e.key === 'ArrowLeft' ? -0.05
+            : e.key === 'PageUp' ? 1 : e.key === 'PageDown' ? -1 : e.key === 'Home' ? -SUPPLY_MAX : 0;
+          if (d !== 0) { e.preventDefault(); onSet(Math.round(Math.max(0, Math.min(SUPPLY_MAX, volts + d)) * 20) / 20); }
+        }}>
+        <circle cx={KNOB.x} cy={KNOB.y} r={KNOB.r} fill="#243B53" stroke="#102A43" strokeWidth={2} />
+        <g transform={`rotate(${angle} ${KNOB.x} ${KNOB.y})`}>
+          <rect x={KNOB.x - 3} y={KNOB.y - KNOB.r + 3} width={6} height={13} rx={3} fill="#F8FAFC" />
+        </g>
+      </g>
+      <text x={176} y={334} textAnchor="end" fontSize={10} fontWeight={700} fill="#DC2626">+</text>
+      <text x={176} y={418} textAnchor="end" fontSize={10} fontWeight={700} fill="#111827">−</text>
+    </g>
+  );
+}
 
-  // Physics calculation of Diode Voltage and Current:
-  // Forward Bias:
-  // If Vin <= Vf: I ~ 0, Vd = Vin
-  // If Vin > Vf: I = (Vin - Vf) / (seriesResistor + rf), Vd = Vf + I * rf
-  // Reverse Bias:
-  // If Vin <= Vz: I = I_leakage ~ 0.005 mA, Vd = Vin
-  // If Vin > Vz: I = (Vin - Vz) / (seriesResistor + rz), Vd = Vz + I * rz
-  let diodeVoltage = 0;
-  let diodeCurrentMa = 0; // in mA
-  let isBreakdownOrConduction = false;
+const ResistorBoard: React.FC<{ r: number }> = ({ r }) => {
+  const bands = r === 220 ? ['#DC2626', '#DC2626', '#92400E', '#CA8A04'] : ['#CA8A04', '#7C3AED', '#92400E', '#CA8A04'];
+  return (
+    <g>
+      <rect x={250} y={418} width={130} height={22} rx={3} fill="url(#lk-wood)" stroke="#8B6F4E" filter="url(#lk-shadow)" />
+      <line x1={262} x2={368} y1={424} y2={424} stroke="#9CA3AF" strokeWidth={1.5} />
+      <rect x={290} y={416} width={50} height={16} rx={7} fill="#E9D8C4" stroke="#8B6F4E" />
+      {bands.map((c, k) => <rect key={k} x={298 + k * 9} y={416} width={4} height={16} fill={c} />)}
+      <text x={315} y={456} textAnchor="middle" fontSize={10} fontWeight={700} fill="#FDE68A">R = {r} Ω</text>
+    </g>
+  );
+};
 
-  if (biasMode === 'forward') {
-    if (inputVoltage <= activeModel.vf) {
-      diodeVoltage = inputVoltage;
-      // Exponential pre-knee conduction: I = 10^-6 * (exp(V / 0.026) - 1)
-      diodeCurrentMa = Math.min(0.2, (Math.exp(inputVoltage / 0.1) - 1) * 0.001);
-      isBreakdownOrConduction = false;
-    } else {
-      const currentA = (inputVoltage - activeModel.vf) / (seriesResistor + activeModel.rf);
-      diodeCurrentMa = currentA * 1000;
-      diodeVoltage = activeModel.vf + currentA * activeModel.rf;
-      isBreakdownOrConduction = true;
-    }
-  } else {
-    // Reverse bias
-    if (inputVoltage <= activeModel.vz) {
-      diodeVoltage = inputVoltage;
-      diodeCurrentMa = 0.005 * (inputVoltage / activeModel.vz); // tiny reverse leakage
-      isBreakdownOrConduction = false;
-    } else {
-      const currentA = (inputVoltage - activeModel.vz) / (seriesResistor + activeModel.rz);
-      diodeCurrentMa = currentA * 1000;
-      diodeVoltage = activeModel.vz + currentA * activeModel.rz;
-      isBreakdownOrConduction = true;
-    }
-  }
+const ZenerMount: React.FC<{ part: string; nominal: number }> = ({ part, nominal }) => (
+  <g>
+    <rect x={420} y={412} width={140} height={28} rx={3} fill="url(#lk-wood)" stroke="#8B6F4E" filter="url(#lk-shadow)" />
+    <line x1={432} x2={548} y1={420} y2={420} stroke="#9CA3AF" strokeWidth={1.5} />
+    <rect x={472} y={413} width={36} height={14} rx={5} fill="#FB923C" fillOpacity={0.85} stroke="#9A3412" />
+    <rect x={500} y={413} width={5} height={14} fill="#111827" />
+    <text x={490} y={456} textAnchor="middle" fontSize={10} fontWeight={700} fill="#FDE68A">Zener {part} ({nominal} V) · band = K</text>
+  </g>
+);
 
-  const powerMw = diodeVoltage * diodeCurrentMa;
+/* ── Graph ────────────────────────────────────────────────────────────────── */
 
-  // Add observation record
-  const addObservation = () => {
-    const newRecord: ZenerObservation = {
-      srNo: observationTable.length + 1,
-      biasMode: biasMode === 'forward' ? 'Forward' : 'Reverse',
-      inputVoltage: parseFloat(inputVoltage.toFixed(2)),
-      diodeVoltage: parseFloat(diodeVoltage.toFixed(3)),
-      diodeCurrent: parseFloat(diodeCurrentMa.toFixed(2)),
-      powerDissipation: parseFloat(powerMw.toFixed(1)),
-      status: biasMode === 'reverse'
-        ? isBreakdownOrConduction ? '⚡ Zener Breakdown Active' : 'Pre-Breakdown (Cutoff)'
-        : isBreakdownOrConduction ? '⚡ Forward Conducting' : 'Below Knee Voltage'
-    };
+interface Row { bias: Bias; supply: number; v: number; i: number }
 
-    setObservationTable([...observationTable, newRecord]);
+function IVGraph({ rows, live, vzNom }: { rows: Row[]; live: Row | null; vzNom: number }) {
+  const gw = 360, gh = 240, ox = 250, oy = 120, vrMax = Math.ceil(vzNom + 2);
+  const px = (r: Row) => (r.bias === 'forward' ? ox + (r.v / 1.2) * (gw - ox - 10) : ox - (r.v / vrMax) * (ox - 20));
+  const py = (r: Row) => (r.bias === 'forward' ? oy - (Math.min(r.i, 55) / 55) * (oy - 10) : oy + (Math.min(r.i, 55) / 55) * (oy - 10));
+  const line = (b: Bias) => rows.filter(r => r.bias === b).sort((a, c) => a.v - c.v).map((r, k) => `${k ? 'L' : 'M'}${px(r)} ${py(r)}`).join(' ');
+  return (
+    <svg viewBox={`0 0 ${gw} ${gh}`} className="w-full h-auto" role="img" aria-label="Zener diode V–I characteristic from recorded readings">
+      <line x1={10} x2={gw - 4} y1={oy} y2={oy} stroke={LAB_COLORS.navy} />
+      <line x1={ox} x2={ox} y1={6} y2={gh - 6} stroke={LAB_COLORS.navy} />
+      {Array.from({ length: vrMax }).map((_, k) => (
+        <g key={k}>
+          <line x1={ox - ((k + 1) / vrMax) * (ox - 20)} x2={ox - ((k + 1) / vrMax) * (ox - 20)} y1={oy - 3} y2={oy + 3} stroke={LAB_COLORS.navy} />
+          {(k + 1) % 2 === 0 && <text x={ox - ((k + 1) / vrMax) * (ox - 20)} y={oy - 6} fontSize={8} textAnchor="middle" fill={LAB_COLORS.muted}>{k + 1}</text>}
+        </g>
+      ))}
+      {[0.4, 0.8, 1.2].map(v => (
+        <text key={v} x={ox + (v / 1.2) * (gw - ox - 10)} y={oy - 6} fontSize={8} textAnchor="middle" fill={LAB_COLORS.muted}>{v}</text>
+      ))}
+      {[10, 20, 30, 40, 50].map(m => (
+        <g key={m}>
+          <text x={ox + 4} y={oy - (m / 55) * (oy - 10) + 3} fontSize={8} fill={LAB_COLORS.muted}>{m}</text>
+          <text x={ox + 4} y={oy + (m / 55) * (oy - 10) + 3} fontSize={8} fill={LAB_COLORS.muted}>{m}</text>
+        </g>
+      ))}
+      <text x={gw - 6} y={oy + 12} fontSize={9} textAnchor="end" fill={LAB_COLORS.navy}>V_F (V)</text>
+      <text x={14} y={oy + 12} fontSize={9} fill={LAB_COLORS.navy}>V_R (V)</text>
+      <text x={ox - 4} y={14} fontSize={9} textAnchor="end" fill={LAB_COLORS.navy}>I_F (mA)</text>
+      <text x={ox - 4} y={gh - 6} fontSize={9} textAnchor="end" fill={LAB_COLORS.navy}>I_R (mA)</text>
+      <path d={line('reverse')} fill="none" stroke={LAB_COLORS.blue} strokeWidth={1.5} />
+      <path d={line('forward')} fill="none" stroke={LAB_COLORS.emerald} strokeWidth={1.5} />
+      {rows.map((r, k) => <circle key={k} cx={px(r)} cy={py(r)} r={3} fill={r.bias === 'forward' ? LAB_COLORS.emerald : LAB_COLORS.blue} />)}
+      {live && <circle cx={px(live)} cy={py(live)} r={5} fill="none" stroke={LAB_COLORS.amber} strokeWidth={2} />}
+    </svg>
+  );
+}
+
+/** Fit V = a + b·I through points with I ≥ minI; returns the I = 0 intercept (the knee / breakdown voltage). */
+function kneeFromRows(rows: Row[], minI: number): { v0: number; r: number; n: number } | null {
+  const pts = rows.filter(r => r.i >= minI);
+  if (pts.length < 2) return null;
+  const mi = pts.reduce((a, r) => a + r.i, 0) / pts.length, mv = pts.reduce((a, r) => a + r.v, 0) / pts.length;
+  const sii = pts.reduce((a, r) => a + (r.i - mi) ** 2, 0);
+  if (sii === 0) return null;
+  const b = pts.reduce((a, r) => a + (r.i - mi) * (r.v - mv), 0) / sii;
+  return { v0: mv - b * mi, r: b * 1000, n: pts.length };
+}
+
+/* ── Main component ───────────────────────────────────────────────────────── */
+
+const ZenerDiodeLab: React.FC = () => {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const [seed, setSeed] = useState(() => Date.now() % 100000);
+  const rnd = useMemo(() => seeded(seed), [seed]);
+  const [zid, setZid] = useState<ZenerId>('z51');
+  const tol = useMemo(() => 1 + (rnd() - 0.5) * 0.04, [rnd]);
+  const zeroInit = useMemo(() => [-0.5, 0.5, 0][Math.floor(rnd() * 3)], [rnd]);
+  const kit = useAssembly(ITEM_IDS);
+  const wiring = useWiring();
+  const [res, setRes] = useState<number>(220);
+  const [vRange, setVRange] = useState<1 | 10>(10);
+  const [supply, setSupply] = useState(0);
+  const [zA, setZA] = useState<number | null>(null);
+  const [rows, setRows] = useState<Row[]>([]);
+  const [entry, setEntry] = useState<[string, string]>(['', '']);
+  const [msg, setMsg] = useState('');
+
+  const z = ZENERS[zid];
+  const vz = z.nominal * tol;
+  const zeroA = zA ?? zeroInit;
+  const circuit = analyse(wiring.wires, wiring.find);
+  const ready = kit.done && circuit.ok;
+  const bias = circuit.bias;
+  const vSpec = vRange === 10 ? V10 : V1;
+  const op = ready ? operatingPoint(supply, res, OHM_PER_V * vRange, bias, vz, z.rz) : { v: 0, i: 0 };
+  const shownI = circuit.ammSign * op.i + zeroA * divValue(MA);
+  const shownV = circuit.voltSign * op.v;
+  const overRange = shownV > vRange * 1.02 || shownI > MA.range * 1.02;
+  const reversed = ready && supply > 0.2 && (circuit.ammSign < 0 || circuit.voltSign < 0) && (op.i > 0.5 || op.v > 0.05);
+
+  const setSupplySafe = (v: number) => {
+    if (!ready) { setMsg(kit.done ? circuit.msg : 'Set up the apparatus first.'); return; }
+    setSupply(v);
+  };
+  const reset = (id: ZenerId = zid) => {
+    setZid(id); setSeed(s => s + 7919); setSupply(0); setRows([]); setEntry(['', '']); setMsg(''); setVRange(10); setZA(null);
+  };
+  const adjustZero = (d: number) => {
+    if (supply > 0) { setMsg('Set the supply to 0 V before adjusting the meter zero.'); return; }
+    setZA(Math.round((zeroA + d) * 4) / 4);
   };
 
-  // Render Circuit Diagram on Canvas
-  useEffect(() => {
-    const canvas = circuitCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  const record = () => {
+    const v = Number(entry[0]), i = Number(entry[1]);
+    if (!ready) { setMsg(circuit.msg || 'Finish the set-up first.'); return; }
+    if (reversed) { setMsg('A needle is deflecting backwards — turn the supply to 0 and swap that meter’s leads.'); return; }
+    if (overRange) { setMsg('A meter is over-range. Turn the supply down (or switch the voltmeter to the 10 V range).'); return; }
+    if (entry[0].trim() === '' || entry[1].trim() === '' || Number.isNaN(v) || Number.isNaN(i)) { setMsg('Type both readings: V in volts and I in mA.'); return; }
+    if (Math.abs(v - shownV) > divValue(vSpec) / 2 + 1e-6) { setMsg(`Voltmeter reading is off. On the ${vRange} V range 1 small division = ${divValue(vSpec)} V — use the magnifier.`); return; }
+    if (Math.abs(i - shownI) > divValue(MA) / 2 + 1e-6) { setMsg('Milliammeter reading is off. 1 small division = 1 mA — read to the nearest division.'); return; }
+    if (rows.some(r => r.bias === bias && Math.abs(r.supply - supply) < 0.05)) { setMsg('You already recorded at this supply setting. Turn the knob to a new voltage.'); return; }
+    setRows(r => [...r, { bias, supply, v, i }]);
+    setEntry(['', '']);
+    setMsg(`Reading ${rows.length + 1} recorded (${bias} bias).`);
+  };
 
-    const width = canvas.width;
-    const height = canvas.height;
+  const rev = rows.filter(r => r.bias === 'reverse'), fwd = rows.filter(r => r.bias === 'forward');
+  const brk = rev.length >= 8 ? kneeFromRows(rev, 3) : null;
+  const knee = fwd.length >= 4 ? kneeFromRows(fwd, 5) : null;
+  const errZ = brk ? (Math.abs(brk.v0 - z.nominal) / z.nominal) * 100 : 0;
 
-    // Lab bench background
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, width, height);
+  const step = !kit.done ? 0 : !circuit.ok ? 1 : rows.length === 0 && supply === 0 ? 2 : rows.length === 0 ? 3
+    : !brk ? 4 : !knee ? 5 : 7;
 
-    // Bench dot grid
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.035)';
-    const dotSpacing = 24;
-    for (let x = 0; x < width; x += dotSpacing) {
-      for (let y = 0; y < height; y += dotSpacing) {
-        ctx.beginPath();
-        ctx.arc(x, y, 1, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
+  const hint = !kit.done
+    ? `Set up: drag each piece of apparatus from the shelf to its outlined place (${kit.count}/${kit.total}).`
+    : !circuit.ok ? 'Wire the circuit: click a terminal, then another. The “Circuit check” box on the right says what is still missing.'
+      : overRange ? 'A needle is past full scale! Turn the supply knob down (or switch the voltmeter to the 10 V range).'
+        : reversed ? 'A needle kicked backwards — that meter is wired the wrong way round. Turn the supply to 0 and swap its leads.'
+          : supply === 0 && rows.length === 0
+            ? (zeroA !== 0 ? 'First check the milliammeter: its needle is not on zero. Turn its zero screw (↺ ↻), then raise the supply.' : `Diode in ${bias} bias through ${res} Ω. Drag the supply knob clockwise (or focus it and press ↑) to apply voltage.`)
+            : brk && bias === 'reverse' && !knee
+              ? 'Reverse characteristic done. Turn the supply to 0 V and rewire the diode the other way round (forward bias), use the 1 V voltmeter range.'
+              : bias === 'reverse' && op.i < 1
+                ? 'Current is still ~0 (only µA leakage) — keep raising the supply in ~0.5 V steps; take small steps once the current starts to rise.'
+                : 'Read the voltmeter (V across the diode) and the milliammeter, type both and press “Record reading”. Then change the supply.';
 
-    const benchGrad = ctx.createLinearGradient(0, 0, 0, height);
-    benchGrad.addColorStop(0, 'rgba(248, 250, 252, 0.6)');
-    benchGrad.addColorStop(1, 'rgba(241, 245, 249, 0.9)');
-    ctx.fillStyle = benchGrad;
-    ctx.fillRect(0, 0, width, height);
-
-    // 1. Regulated DC Power Supply Unit (Left side)
-    const psuX = 50;
-    const psuY = 60;
-    const psuW = 150;
-    const psuH = 180;
-
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.15)';
-    ctx.shadowBlur = 10;
-    ctx.shadowOffsetY = 6;
-    // Outer metallic chassis
-    ctx.fillStyle = '#1E293B';
-    ctx.beginPath();
-    ctx.roundRect(psuX, psuY, psuW, psuH, 8);
-    ctx.fill();
-    ctx.restore();
-
-    // PSU Panel Header
-    ctx.fillStyle = '#0EA5E9';
-    ctx.font = 'bold 11px system-ui';
-    ctx.textAlign = 'center';
-    ctx.fillText('DC POWER SUPPLY', psuX + psuW / 2, psuY + 22);
-
-    // Digital LED Display for Voltage
-    ctx.fillStyle = '#0F172A';
-    ctx.fillRect(psuX + 16, psuY + 34, psuW - 32, 42);
-    ctx.strokeStyle = '#334155';
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(psuX + 16, psuY + 34, psuW - 32, 42);
-
-    ctx.fillStyle = '#38BDF8';
-    ctx.font = 'bold 22px monospace';
-    ctx.fillText(`${inputVoltage.toFixed(2)} V`, psuX + psuW / 2, psuY + 64);
-
-    // Output Terminals (+ and -)
-    const termPlusX = psuX + 45;
-    const termMinusX = psuX + psuW - 45;
-    const termY = psuY + psuH - 30;
-
-    // + Terminal (Red)
-    ctx.fillStyle = '#EF4444';
-    ctx.beginPath();
-    ctx.arc(termPlusX, termY, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = 'bold 10px monospace';
-    ctx.fillText('+', termPlusX, termY + 3);
-
-    // - Terminal (Black)
-    ctx.fillStyle = '#0F172A';
-    ctx.beginPath();
-    ctx.arc(termMinusX, termY, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillText('−', termMinusX, termY + 3);
-
-    // 2. Digital Multimeter Panel Meters (Voltmeter & Milliammeter)
-    // Voltmeter (measures Diode V)
-    const meterVY = 50;
-    const meterVX = 450;
-    const meterW = 140;
-    const meterH = 75;
-
-    ctx.save();
-    ctx.fillStyle = '#0F172A';
-    ctx.beginPath();
-    ctx.roundRect(meterVX, meterVY, meterW, meterH, 6);
-    ctx.fill();
-    ctx.restore();
-
-    ctx.fillStyle = '#94A3B8';
-    ctx.font = 'bold 9px system-ui';
-    ctx.textAlign = 'center';
-    ctx.fillText('DIGITAL VOLTMETER (Vz/Vf)', meterVX + meterW / 2, meterVY + 18);
-
-    ctx.fillStyle = '#10B981';
-    ctx.font = 'bold 20px monospace';
-    ctx.fillText(`${diodeVoltage.toFixed(3)} V`, meterVX + meterW / 2, meterVY + 52);
-
-    // Milliammeter (measures Series I)
-    const meterIX = 260;
-    const meterIY = 50;
-
-    ctx.save();
-    ctx.fillStyle = '#0F172A';
-    ctx.beginPath();
-    ctx.roundRect(meterIX, meterIY, meterW, meterH, 6);
-    ctx.fill();
-    ctx.restore();
-
-    ctx.fillStyle = '#94A3B8';
-    ctx.font = 'bold 9px system-ui';
-    ctx.textAlign = 'center';
-    ctx.fillText('MILLIAMMETER (I)', meterIX + meterW / 2, meterIY + 18);
-
-    ctx.fillStyle = '#F59E0B';
-    ctx.font = 'bold 20px monospace';
-    ctx.fillText(`${diodeCurrentMa.toFixed(2)} mA`, meterIX + meterW / 2, meterIY + 52);
-
-    // 3. Breadboard / Circuit Layout with Zener Diode & Resistor
-    const bbX = 250;
-    const bbY = 150;
-    const bbW = 380;
-    const bbH = 120;
-
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.12)';
-    ctx.shadowBlur = 8;
-    ctx.shadowOffsetY = 4;
-    ctx.fillStyle = '#F1F5F9';
-    ctx.beginPath();
-    ctx.roundRect(bbX, bbY, bbW, bbH, 8);
-    ctx.fill();
-    ctx.strokeStyle = '#CBD5E1';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.restore();
-
-    // Circuit wires on breadboard
-    const wireYTop = bbY + 40;
-    const wireYBottom = bbY + 85;
-
-    ctx.strokeStyle = '#2563EB';
-    ctx.lineWidth = 3;
-
-    // From PSU(+) to Series Resistor
-    ctx.beginPath();
-    ctx.moveTo(termPlusX, termY);
-    ctx.lineTo(termPlusX, wireYTop);
-    ctx.lineTo(bbX + 40, wireYTop);
-    ctx.stroke();
-
-    // Series Current-Limiting Resistor (Rs)
-    const rsX = bbX + 80;
-    ctx.save();
-    ctx.fillStyle = '#D97706';
-    ctx.fillRect(rsX - 30, wireYTop - 10, 60, 20);
-    ctx.strokeStyle = '#78350F';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(rsX - 30, wireYTop - 10, 60, 20);
-
-    // Color bands
-    ctx.fillStyle = '#DC2626';
-    ctx.fillRect(rsX - 18, wireYTop - 10, 5, 20);
-    ctx.fillStyle = '#DC2626';
-    ctx.fillRect(rsX - 6, wireYTop - 10, 5, 20);
-    ctx.fillStyle = '#92400E';
-    ctx.fillRect(rsX + 6, wireYTop - 10, 5, 20);
-    ctx.fillStyle = '#EAB308';
-    ctx.fillRect(rsX + 18, wireYTop - 10, 4, 20);
-
-    ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 9px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(`Rs: ${seriesResistor}Ω`, rsX, wireYTop - 14);
-    ctx.restore();
-
-    // Wire through Milliammeter to Zener diode junction
-    const zenerX = bbX + 260;
-
-    ctx.strokeStyle = '#2563EB';
-    ctx.beginPath();
-    ctx.moveTo(rsX + 30, wireYTop);
-    ctx.lineTo(zenerX, wireYTop);
-    ctx.stroke();
-
-    // Draw Zener Diode Symbol / Component
-    const zenerMidY = (wireYTop + wireYBottom) / 2;
-
-    ctx.save();
-    // Glass diode body
-    ctx.fillStyle = '#EA580C'; // orange glass body
-    ctx.beginPath();
-    ctx.roundRect(zenerX - 10, zenerMidY - 14, 20, 28, 4);
-    ctx.fill();
-    ctx.strokeStyle = '#9A3412';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Cathode black band (determines forward/reverse orientation)
-    ctx.fillStyle = '#0F172A';
-    if (biasMode === 'reverse') {
-      // Cathode connected to positive (top)
-      ctx.fillRect(zenerX - 10, zenerMidY - 14, 20, 7);
-    } else {
-      // Cathode connected to negative (bottom)
-      ctx.fillRect(zenerX - 10, zenerMidY + 7, 20, 7);
-    }
-
-    // Zener leads
-    ctx.strokeStyle = '#64748B';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.moveTo(zenerX, wireYTop);
-    ctx.lineTo(zenerX, zenerMidY - 14);
-    ctx.moveTo(zenerX, zenerMidY + 14);
-    ctx.lineTo(zenerX, wireYBottom);
-    ctx.stroke();
-
-    // Zener Symbol label
-    ctx.fillStyle = '#0EA5E9';
-    ctx.font = 'bold 10px monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText(`ZENER: ${activeModel.vz}V`, zenerX + 16, zenerMidY - 2);
-    ctx.fillStyle = '#64748B';
-    ctx.font = '9px system-ui';
-    ctx.fillText(`Cathode ${biasMode === 'reverse' ? '▲ Top (Reverse)' : '▼ Bottom (Forward)'}`, zenerX + 16, zenerMidY + 12);
-    ctx.restore();
-
-    // Bottom return wire to PSU(-)
-    ctx.strokeStyle = '#0F172A';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(zenerX, wireYBottom);
-    ctx.lineTo(termMinusX, wireYBottom);
-    ctx.lineTo(termMinusX, termY);
-    ctx.stroke();
-
-    // Connecting wires to Voltmeter
-    ctx.strokeStyle = 'rgba(16, 185, 129, 0.7)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(meterVX + 20, meterVY + meterH);
-    ctx.lineTo(zenerX - 5, wireYTop);
-    ctx.moveTo(meterVX + meterW - 20, meterVY + meterH);
-    ctx.lineTo(zenerX - 5, wireYBottom);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  }, [inputVoltage, diodeVoltage, diodeCurrentMa, seriesResistor, activeModel, biasMode]);
-
-  // Render I-V Characteristic Curve Graph Canvas
-  useEffect(() => {
-    const canvas = graphCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const width = canvas.width;
-    const height = canvas.height;
-
-    // Clear
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, width, height);
-
-    // Origin centered near right/middle for reverse breakdown emphasis
-    const ox = width * 0.65;
-    const oy = height * 0.45;
-
-    // Scale factors: X-axis (Volts) & Y-axis (mA)
-    const scaleX = 18; // px per Volt
-    const scaleY = 3.5; // px per mA
-
-    // Grid lines
-    ctx.strokeStyle = '#F1F5F9';
-    ctx.lineWidth = 1;
-    for (let x = 0; x < width; x += 20) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-    }
-    for (let y = 0; y < height; y += 20) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
-
-    // Coordinate Axes
-    ctx.strokeStyle = '#64748B';
-    ctx.lineWidth = 1.5;
-
-    // X-Axis
-    ctx.beginPath();
-    ctx.moveTo(20, oy);
-    ctx.lineTo(width - 20, oy);
-    ctx.stroke();
-
-    // Y-Axis
-    ctx.beginPath();
-    ctx.moveTo(ox, 15);
-    ctx.lineTo(ox, height - 15);
-    ctx.stroke();
-
-    // Axis Labels
-    ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 9px system-ui';
-    ctx.textAlign = 'right';
-    ctx.fillText('+VF (V) →', width - 25, oy - 6);
-    ctx.textAlign = 'left';
-    ctx.fillText('← -VZ (V) (Reverse Voltage)', 25, oy - 6);
-
-    ctx.textAlign = 'center';
-    ctx.fillText('+IF (mA)', ox + 28, 25);
-    ctx.fillText('-IZ (mA)', ox + 28, height - 20);
-
-    // Plot Theoretical Zener I-V Curve
-    // 1. Forward Bias Region (1st Quadrant)
-    ctx.strokeStyle = '#0EA5E9';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-
-    const ptsForward = [];
-    for (let v = 0; v <= 1.5; v += 0.05) {
-      let i = 0;
-      if (v <= activeModel.vf) {
-        i = (Math.exp(v / 0.1) - 1) * 0.001;
-      } else {
-        i = (v - activeModel.vf) * 30;
-      }
-      const px = ox + v * scaleX;
-      const py = oy - i * scaleY;
-      ptsForward.push({ px, py });
-    }
-
-    ctx.moveTo(ox, oy);
-    ptsForward.forEach(pt => ctx.lineTo(pt.px, pt.py));
-    ctx.stroke();
-
-    // 2. Reverse Bias Breakdown Region (3rd Quadrant)
-    ctx.strokeStyle = '#8B5CF6';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.moveTo(ox, oy);
-
-    const ptsReverse = [];
-    for (let v = 0; v <= 12; v += 0.1) {
-      let i = 0;
-      if (v <= activeModel.vz) {
-        i = 0.05 * (v / activeModel.vz);
-      } else {
-        // Sharp vertical drop at Zener breakdown Vz
-        i = (v - activeModel.vz) * 35;
-      }
-      const px = ox - v * scaleX;
-      const py = oy + i * scaleY;
-      ptsReverse.push({ px, py });
-    }
-
-    ptsReverse.forEach(pt => ctx.lineTo(pt.px, pt.py));
-    ctx.stroke();
-
-    // Knee Voltage Annotations
-    // Vz breakdown tick
-    const vzPx = ox - activeModel.vz * scaleX;
-    ctx.strokeStyle = '#DC2626';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(vzPx, 20);
-    ctx.lineTo(vzPx, height - 20);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.fillStyle = '#DC2626';
-    ctx.font = 'bold 9px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(`Vz = ${activeModel.vz}V`, vzPx, oy + 16);
-
-    // Current Operating Point Indicator on Curve
-    let curPx = ox;
-    let curPy = oy;
-
-    if (biasMode === 'forward') {
-      curPx = ox + diodeVoltage * scaleX;
-      curPy = oy - diodeCurrentMa * scaleY;
-    } else {
-      curPx = ox - diodeVoltage * scaleX;
-      curPy = oy + diodeCurrentMa * scaleY;
-    }
-
-    ctx.fillStyle = '#EF4444';
-    ctx.beginPath();
-    ctx.arc(curPx, curPy, 5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#FFFFFF';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    // Glowing halo around operating point
-    ctx.fillStyle = 'rgba(239, 68, 68, 0.25)';
-    ctx.beginPath();
-    ctx.arc(curPx, curPy, 10, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Dynamic operating point badge
-    ctx.fillStyle = '#0F172A';
-    ctx.beginPath();
-    ctx.roundRect(curPx + 8, curPy - 20, 95, 20, 4);
-    ctx.fill();
-    ctx.fillStyle = '#38BDF8';
-    ctx.font = 'bold 9px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(`(${diodeVoltage.toFixed(2)}V, ${diodeCurrentMa.toFixed(1)}mA)`, curPx + 55, curPy - 7);
-  }, [activeModel, biasMode, diodeVoltage, diodeCurrentMa]);
+  const terms = TERMINALS.map(t => ({ ...t, hidden: !kit.placed[t.item] }));
 
   return (
-    <div className="flex flex-col gap-6 w-full max-w-6xl mx-auto p-4 select-none">
-      {/* Simulation Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-sky-500" />
-            Zener Diode — V-I Characteristics & Breakdown
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Plot forward & reverse bias characteristics of a Zener diode, identify Zener breakdown knee voltage <span className="font-semibold text-slate-700">Vz</span> and dynamic resistance <span className="font-semibold text-slate-700">rz = ΔVz / ΔIz</span>.
-          </p>
-        </div>
+    <LabShell
+      title="Zener Diode — V–I Characteristic"
+      subtitle="Set up and wire the circuit yourself, raise the supply step by step, read the analogue meters, and find the breakdown voltage from your I–V curve."
+      accent={LAB_COLORS.blue}
+      steps={STEPS}
+      currentStep={step}
+      hint={hint}
+      onReset={() => { kit.reset(); wiring.clear(); reset(); }}
+      bench={
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Zener diode bench: DC supply, series resistor, Zener diode, milliammeter and voltmeter">
+          <LabDefs />
+          <LabWall width={W} height={H} />
+          <rect x={575} y={337} width={440} height={10} rx={2} fill="url(#lk-wood)" stroke="#8B6F4E" />
+          <rect x={590} y={347} width={8} height={TABLE_Y - 347} fill="#8B6F4E" />
+          <rect x={998} y={347} width={8} height={TABLE_Y - 347} fill="#8B6F4E" />
+          <LabTable y={TABLE_Y} width={W} height={H - TABLE_Y} />
 
-        {/* Bias Mode Selector */}
-        <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-semibold">
-          <button
-            onClick={() => setBiasMode('reverse')}
-            className={`px-3 py-1.5 rounded-lg transition ${
-              biasMode === 'reverse' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Reverse Bias (Zener Breakdown)
-          </button>
-          <button
-            onClick={() => setBiasMode('forward')}
-            className={`px-3 py-1.5 rounded-lg transition ${
-              biasMode === 'forward' ? 'bg-sky-500 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Forward Bias (Normal Diode)
-          </button>
-        </div>
-      </div>
+          {kit.placed.supply && <Supply volts={supply} onSet={setSupplySafe} svgRef={svgRef} disabled={!ready} />}
+          {kit.placed.res && <ResistorBoard r={res} />}
+          {kit.placed.zener && <ZenerMount part={z.part} nominal={z.nominal} />}
+          {kit.placed.ma && <ScaledMeter cx={AM_C.x} cy={AM_C.y} s={MS} spec={MA} value={shownI} caption="Milliammeter 0–50 mA" onZeroAdjust={adjustZero} />}
+          {kit.placed.volt && <ScaledMeter cx={VM_C.x} cy={VM_C.y} s={MS} spec={vSpec} value={shownV} caption={`Voltmeter 0–${vRange} V`} />}
 
-      {/* Main Dual Stage: Circuit Workbench & Dynamic I-V Graph */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left: Interactive Circuit Canvas (7 cols) */}
-        <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-md overflow-hidden flex flex-col">
-          <div className="p-3 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700 flex items-center justify-between">
-            <span className="flex items-center gap-2">
-              <Zap className="w-4 h-4 text-sky-500" />
-              Real Lab Workbench Circuit
-            </span>
-            <span className="text-[11px] font-mono text-slate-500">
-              Rs = {seriesResistor}Ω | Zener: {activeModel.name.split(' ')[0]}
-            </span>
-          </div>
-
-          <canvas
-            ref={circuitCanvasRef}
-            width={580}
-            height={280}
-            className="w-full h-auto"
-          />
-        </div>
-
-        {/* Right: Dynamic I-V Characteristic Curve (5 cols) */}
-        <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-md overflow-hidden flex flex-col">
-          <div className="p-3 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700 flex items-center justify-between">
-            <span className="flex items-center gap-2">
-              <Activity className="w-4 h-4 text-indigo-500" />
-              Dynamic I-V Characteristic Curve
-            </span>
-            <span className="text-[10px] font-mono text-emerald-600 font-semibold">
-              Vz = {activeModel.vz}V
-            </span>
-          </div>
-
-          <canvas
-            ref={graphCanvasRef}
-            width={420}
-            height={280}
-            className="w-full h-auto"
-          />
-        </div>
-      </div>
-
-      {/* Interactive Controls & Live Readings */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        {/* Card 1: Input Voltage Slider */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-1">
-              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                Input Voltage (Vin)
-              </label>
-              <span className="text-sm font-bold font-mono text-sky-600">{inputVoltage.toFixed(2)} V</span>
-            </div>
-
-            <input
-              type="range"
-              min="0.0"
-              max="15.0"
-              step="0.1"
-              value={inputVoltage}
-              onChange={e => setInputVoltage(parseFloat(e.target.value))}
-              className="w-full accent-sky-500 cursor-pointer"
-            />
-            <div className="flex justify-between text-[10px] text-slate-400 mt-1">
-              <span>0.0V</span>
-              <span>7.5V</span>
-              <span>15.0V</span>
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Breakdown Condition:</span>
-            <span className={`font-bold ${isBreakdownOrConduction ? 'text-emerald-600' : 'text-slate-500'}`}>
-              {isBreakdownOrConduction ? '⚡ Active Breakdown' : 'Cutoff / Leakage'}
-            </span>
-          </div>
-        </div>
-
-        {/* Card 2: Zener Diode Selection */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider block mb-2">
-              Zener Diode Rating (Vz)
-            </label>
-            <select
-              value={selectedModelIdx}
-              onChange={e => setSelectedModelIdx(parseInt(e.target.value))}
-              className="w-full text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
-            >
-              {ZENER_MODELS.map((model, idx) => (
-                <option key={model.name} value={idx}>
-                  {model.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Dynamic rz:</span>
-            <span className="font-mono font-bold text-slate-800">{activeModel.rz} Ω</span>
-          </div>
-        </div>
-
-        {/* Card 3: Series Limiting Resistor Rs */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-2">
-              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                Series Resistor (Rs)
-              </label>
-              <span className="text-sm font-bold font-mono text-indigo-600">{seriesResistor} Ω</span>
-            </div>
-            <div className="grid grid-cols-3 gap-1.5">
-              {[100, 220, 470].map(rVal => (
-                <button
-                  key={rVal}
-                  onClick={() => setSeriesResistor(rVal)}
-                  className={`py-1.5 rounded-lg text-xs font-bold transition ${
-                    seriesResistor === rVal
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {rVal}Ω
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Power P = V·I:</span>
-            <span className="font-mono font-bold text-slate-800">{powerMw.toFixed(1)} mW</span>
-          </div>
-        </div>
-
-        {/* Card 4: Action Buttons */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider block mb-1">
-              Live Operating Point
-            </span>
-            <div className="font-mono text-base font-bold text-slate-900">
-              {diodeVoltage.toFixed(2)} V / {diodeCurrentMa.toFixed(1)} mA
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center gap-2">
-            <button
-              onClick={addObservation}
-              className="w-full py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white active:scale-95 flex items-center justify-center gap-1.5 shadow-sm transition"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Record Reading
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Observation Table & Data Analysis */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-          <div>
-            <h3 className="text-base font-bold text-slate-900">Observation Table</h3>
-            <p className="text-xs text-slate-500">
-              V-I Characteristics in Forward and Reverse Bias Regions
-            </p>
-          </div>
-
-          {observationTable.length > 0 && (
-            <button
-              onClick={() => setObservationTable([])}
-              className="text-xs text-rose-600 hover:text-rose-700 flex items-center gap-1 font-medium transition"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Clear Table
-            </button>
+          <WiringLayer svgRef={svgRef} terminals={terms} wires={wiring.wires}
+            onAdd={wiring.add} onRemove={i => { wiring.removeAt(i); setMsg('Wire removed.'); }}
+            disabled={!kit.done || supply > 0} onMessage={setMsg} />
+          <AssemblyLayer svgRef={svgRef} items={ITEMS} placed={kit.placed} onPlace={kit.place} onMessage={setMsg} shelf={SHELF} />
+        </svg>
+      }
+      side={
+        <>
+          {!ready && <SetupChecklist items={ITEMS} placed={kit.placed} extra={[{ label: 'Circuit wired correctly', done: circuit.ok }]} />}
+          {kit.done && !circuit.ok && (
+            <Panel title="Circuit check" icon={<Zap size={14} />}>
+              <p className="text-sm" role="status" style={{ color: '#B45309' }}>{circuit.msg}</p>
+            </Panel>
           )}
-        </div>
-
-        {observationTable.length === 0 ? (
-          <div className="text-center py-8 text-slate-400 text-xs bg-slate-50 rounded-lg border border-dashed border-slate-200">
-            No readings recorded yet. Vary input voltage across pre-breakdown and breakdown regions, then click &quot;Record Reading&quot;.
+          <Panel title="Read the meters" icon={<Gauge size={14} />}>
+            <div className="grid grid-cols-2 gap-2 mb-3">
+              <MeterLoupe spec={vSpec} value={kit.placed.volt ? shownV : 0} title="Voltmeter" />
+              <MeterLoupe spec={MA} value={kit.placed.ma ? shownI : 0} title="Milliammeter" />
+            </div>
+            <ReadingEntry labels={['V (volt)', 'I (mA)']} values={entry}
+              onChange={(k, v) => setEntry(e => (k === 0 ? [v, e[1]] : [e[0], v]))} onRecord={record} disabled={!ready} />
+          </Panel>
+          <Panel title="Circuit" icon={<Zap size={14} />}>
+            <div className="grid grid-cols-2 gap-2">
+              {([10, 1] as const).map(vr => (
+                <LabButton key={vr} active={vRange === vr} onClick={() => setVRange(vr)}>Voltmeter {vr} V</LabButton>
+              ))}
+              {RESISTORS.map(r => (
+                <LabButton key={r} active={res === r} disabled={supply > 0} onClick={() => setRes(r)}>R = {r} Ω</LabButton>
+              ))}
+              {(Object.keys(ZENERS) as ZenerId[]).map(id => (
+                <LabButton key={id} active={id === zid} disabled={supply > 0} onClick={() => reset(id)}>{ZENERS[id].nominal} V Zener</LabButton>
+              ))}
+            </div>
+            <div className="mt-3"><ReadoutGrid>
+              <Readout label="Bias (from wiring)" value={ready ? (bias === 'reverse' ? 'Reverse' : 'Forward') : '—'} />
+              <Readout label="Readings" value={`${rev.length} R · ${fwd.length} F`} tone={brk ? 'good' : 'default'} />
+            </ReadoutGrid></div>
+            <LabButton className="w-full mt-2" onClick={() => setSupplySafe(0)} disabled={supply === 0}>Turn supply to 0 V</LabButton>
+          </Panel>
+          {msg && <p className="text-sm px-1" role="status" style={{ color: LAB_COLORS.muted }}>{msg}</p>}
+        </>
+      }
+      bottom={
+        <>
+          <div className="grid gap-4 md:grid-cols-2 items-start">
+            <Panel title="V–I characteristic (your readings)">
+              <IVGraph rows={rows} live={ready ? { bias, supply, v: Math.max(0, shownV), i: Math.max(0, shownI) } : null} vzNom={z.nominal} />
+            </Panel>
+            {brk && (
+              <ResultBanner title={`Breakdown voltage V_Z ≈ ${brk.v0.toFixed(2)} V`}>
+                <p>The steep breakdown line through your {brk.n} readings above 3 mA, extrapolated to I = 0, gives V_Z = {brk.v0.toFixed(2)} V
+                  {' '}(rated {z.nominal} V ± 5 % → difference {errZ.toFixed(1)} %). Dynamic resistance r_z = ΔV/ΔI ≈ {brk.r.toFixed(1)} Ω — tiny, so V stays almost constant while I changes: this is why a Zener is used as a voltage regulator.</p>
+                {knee
+                  ? <p>Forward bias: the linear part extrapolates to a knee voltage of ≈ {knee.v0.toFixed(2)} V — like any silicon diode (≈ 0.7 V).</p>
+                  : <p>Next: rewire for forward bias and take at least 4 readings to find the knee voltage.</p>}
+              </ResultBanner>
+            )}
           </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold">
-                  <th className="py-2.5 px-3">#</th>
-                  <th className="py-2.5 px-3">Bias Mode</th>
-                  <th className="py-2.5 px-3">Input Voltage Vin (V)</th>
-                  <th className="py-2.5 px-3">Diode Voltage Vd (V)</th>
-                  <th className="py-2.5 px-3">Current I (mA)</th>
-                  <th className="py-2.5 px-3">Power (mW)</th>
-                  <th className="py-2.5 px-3">Operating State</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {observationTable.map(row => (
-                  <tr key={row.srNo} className="hover:bg-slate-50/80 transition">
-                    <td className="py-2.5 px-3 font-mono text-slate-500">{row.srNo}</td>
-                    <td className="py-2.5 px-3 font-semibold text-slate-800">{row.biasMode}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-800">{row.inputVoltage.toFixed(2)}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-sky-600">{row.diodeVoltage.toFixed(3)}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-indigo-600">{row.diodeCurrent.toFixed(2)}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-700">{row.powerDissipation.toFixed(1)}</td>
-                    <td className="py-2.5 px-3">
-                      <span
-                        className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                          row.status.includes('Active') || row.status.includes('Conducting')
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-slate-100 text-slate-600'
-                        }`}
-                      >
-                        {row.status}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {/* Theoretical Summary Box */}
-        <div className="mt-5 p-4 rounded-xl bg-sky-50/70 border border-sky-100 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 text-xs text-sky-950">
-          <div>
-            <div className="font-bold text-sky-900 mb-0.5">Key Zener Characteristics:</div>
-            <ul className="list-disc list-inside text-sky-800 space-y-0.5">
-              <li><strong>Zener Breakdown:</strong> In reverse bias, when reverse voltage reaches Vz, electric field breakdown occurs, maintaining virtually constant voltage across terminals.</li>
-              <li><strong>Dynamic Resistance:</strong> rz = &Delta;Vz / &Delta;Iz (measured from slope of reverse breakdown curve).</li>
-              <li><strong>Voltage Regulation:</strong> Used in parallel with load to regulate DC voltage against input fluctuations.</li>
-            </ul>
-          </div>
-          <div className="bg-white px-4 py-3 rounded-lg border border-sky-200 text-center shrink-0">
-            <div className="text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Dynamic Resistance</div>
-            <div className="font-mono font-bold text-sm text-sky-600 mt-0.5">rz = &Delta;Vz / &Delta;Iz</div>
-          </div>
-        </div>
-      </div>
-    </div>
+          <ObservationTable
+            columns={['S.No.', 'Bias', 'Supply (V)', 'Voltage across Zener V (V)', 'Current I (mA)']}
+            rows={rows.map((r, k) => [k + 1, r.bias === 'reverse' ? 'Reverse' : 'Forward', r.supply.toFixed(2), r.v.toFixed(2), r.i.toFixed(1)])}
+            onClear={() => setRows([])}
+            emptyText="Raise the supply, read both meters and press “Record reading”. Take at least 8 reverse readings across the knee, then 4+ forward."
+          />
+        </>
+      }
+    />
   );
 };
 

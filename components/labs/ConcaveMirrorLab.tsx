@@ -1,1050 +1,371 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { RotateCcw, Plus, Trash2, Eye, HelpCircle } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Ruler, Eye, Calculator, Crosshair } from 'lucide-react';
+import {
+  LabShell, Panel, LabButton, ObservationTable, ResultBanner, ReadoutGrid, Readout, LAB_COLORS, LabDefs, useSvgPoint,
+  AssemblyLayer, useAssembly, SetupChecklist, LabWall, LabTable, seeded, type ShelfItem,
+} from '../labkit';
+import {
+  OB, cmX, clamp, round1, round2, BenchRail, PrincipalAxis, Upright, useRailDrag, ScaleMagnifier,
+  NumField, checkReading, IndexRod, InverseGraph, focalFromGraph,
+} from './physics/OpticalBench';
 
-type ObjectType = 'candle' | 'arrow' | 'letterF';
+/* ── Optics model ─────────────────────────────────────────────────────────────
+ * Spherical concave mirror, f = R/2 = 15.0 cm. New Cartesian convention: object,
+ * real image and f are all in front of the mirror, so u, v, f < 0 and
+ * 1/v + 1/u = 1/f, i.e. f = uv/(u + v). In magnitudes 1/|u| + 1/|v| = 1/|f|.
+ *
+ * Method: u–v by no-parallax. The object needle's tip sits on the principal
+ * axis; its real, inverted image is located by sliding the image needle until
+ * the two tips stay together as the eye moves sideways. The relative sideways
+ * shift seen is proportional to (needle distance − image distance), so an eye
+ * can locate the image only to about ±0.2–0.3 cm — the realistic scatter.
+ * The mirror's pole is a few mm in front of its saddle pointer, and each needle
+ * tip is slightly off its pointer: the index rod (20.0 cm) measures this.
+ */
 
-interface ObservationRow {
-  srNo: number;
-  objectType: string;
-  u: number;
-  v_calc: number;
-  v_measured: number;
-  f_calc: number;
-  magnification: number;
-  nature: string;
-}
+const F_TRUE = 15.0;       // cm (magnitude)
+const MIRROR_AT = 90.0;    // mirror saddle clamped at the 90 cm mark
+const ROD = 20.0;          // index rod, cm
+const PARALLAX_OK = 0.25;  // cm — smallest needle–image separation the eye can detect
+const NEEDLE = 3.0;        // object needle length below its tip, cm
+const APERTURE = 5.5;      // mirror half-height drawn, cm
+const VS = 10;             // px per cm vertically
+const MIN_READINGS = 5;
+const STEPS = ['Set up apparatus', 'Index correction', 'Place object needle', 'Remove parallax', 'Read scale & record', `${MIN_READINGS}+ readings`, 'Find f'];
+
+type Phase = 'setup' | 'indexU' | 'indexV' | 'perform';
+interface Reading { obj: number; img: number; u: number; v: number; f: number }
+
+/* ── Shelf ────────────────────────────────────────────────────────────────── */
+
+const ITEMS: ShelfItem[] = [
+  { id: 'mirror', name: 'Concave mirror', slot: { x: cmX(MIRROR_AT) - 34, y: OB.AXIS_Y - 72, w: 68, h: OB.RAIL_Y - OB.AXIS_Y + 88 },
+    icon: <g><path d="M-4 -26 Q8 0 -4 26" fill="none" stroke="#475569" strokeWidth={5} /><path d="M-7 -26 Q5 0 -7 26" fill="none" stroke="#CBD5E1" strokeWidth={2} /></g>,
+    hint: 'The mirror goes at the right end of the bench (90 cm mark), its reflecting face towards the left.' },
+  { id: 'object', name: 'Object needle', requires: ['mirror'], slot: { x: cmX(4), y: OB.AXIS_Y - 50, w: cmX(82) - cmX(4), h: OB.RAIL_Y - OB.AXIS_Y + 66 },
+    icon: <g><line x1={0} y1={-24} x2={0} y2={20} stroke="#334155" strokeWidth={2} /><circle cx={0} cy={22} r={4} fill="#DC2626" /></g>,
+    hint: 'Needles stand on the bench in front of the mirror (to its left).' },
+  { id: 'image', name: 'Image needle', requires: ['mirror'], slot: { x: cmX(4), y: OB.AXIS_Y - 50, w: cmX(82) - cmX(4), h: OB.RAIL_Y - OB.AXIS_Y + 66 },
+    icon: <g><line x1={0} y1={-24} x2={0} y2={20} stroke="#334155" strokeWidth={2} /><circle cx={0} cy={22} r={4} fill="#2563EB" /></g>,
+    hint: 'Needles stand on the bench in front of the mirror (to its left).' },
+  { id: 'rod', name: 'Index rod', requires: ['mirror', 'object'], slot: { x: cmX(MIRROR_AT - ROD) - 6, y: OB.AXIS_Y - 22, w: ROD * OB.PX + 12, h: 44 },
+    icon: <g><rect x={-30} y={-2} width={60} height={4} rx={2} fill="#94A3B8" stroke="#475569" /></g>,
+    hint: 'Lay the index rod along the axis with one end touching the pole of the mirror.' },
+];
+const ITEM_IDS = ITEMS.map(i => i.id);
+
+/* ── Eye view (look into the mirror along the axis) ───────────────────────── */
+
+interface EyeViewProps { eye: number; onEye: (e: number) => void; gapCm: number; m: number; visible: boolean }
+
+/**
+ * What the student sees from the far end of the bench: the inverted image of the
+ * object needle (from above) and the image needle (from below). Drag the eye
+ * left/right — if the tips separate, there is parallax.
+ */
+const EyeView: React.FC<EyeViewProps> = ({ eye, onEye, gapCm, m, visible }) => {
+  const ref = useRef<SVGSVGElement>(null);
+  const toSvg = useSvgPoint(ref);
+  const [drag, setDrag] = useState(false);
+  const shift = eye * gapCm * 16; // px
+  const imgLen = clamp(NEEDLE * m * 14, 18, 86);
+  const setFrom = (cx: number, cy: number) => onEye(clamp((toSvg(cx, cy).x - 120) / 90, -1, 1));
+  return (
+    <svg ref={ref} viewBox="0 0 240 210" className="w-full h-auto select-none" role="img" aria-label="View into the mirror: check for parallax">
+      <rect x={6} y={4} width={228} height={160} rx={8} fill="#0F172A" />
+      <ellipse cx={120} cy={84} rx={104} ry={74} fill="#1E293B" stroke="#475569" />
+      {visible ? (
+        <>
+          <g style={{ transform: `translateX(${-eye * 6}px)` }}>
+            <line x1={120 + shift} x2={120 + shift} y1={84 - imgLen} y2={84} stroke="#CBD5E1" strokeWidth={2.2} />
+            <circle cx={120 + shift} cy={84 - imgLen - 3} r={4.5} fill="#F87171" />
+          </g>
+          <g style={{ transform: `translateX(${-eye * 6}px)` }}>
+            <line x1={120} x2={120} y1={86} y2={160} stroke="#E2E8F0" strokeWidth={2.4} />
+            <circle cx={120} cy={162} r={5} fill="#60A5FA" />
+          </g>
+        </>
+      ) : (
+        <text x={120} y={88} textAnchor="middle" fontSize={10.5} fill="#94A3B8">No real image in front of the mirror</text>
+      )}
+      <text x={12} y={18} fontSize={9} fill="#94A3B8">image (inverted, from above)</text>
+      <text x={12} y={158} fontSize={9} fill="#94A3B8">image needle</text>
+      {/* Eye track */}
+      <line x1={30} x2={210} y1={188} y2={188} stroke={LAB_COLORS.line} strokeWidth={4} strokeLinecap="round" />
+      <g role="slider" tabIndex={0} aria-label="Move your eye sideways (arrow keys)" aria-valuemin={-1} aria-valuemax={1} aria-valuenow={round2(eye)}
+        className="lab-draggable" style={{ cursor: drag ? 'grabbing' : 'grab', touchAction: 'none', outline: 'none' }}
+        onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); setDrag(true); setFrom(e.clientX, e.clientY); }}
+        onPointerMove={e => { if (drag) setFrom(e.clientX, e.clientY); }}
+        onPointerUp={e => { e.currentTarget.releasePointerCapture(e.pointerId); setDrag(false); }}
+        onKeyDown={e => {
+          if (e.key === 'ArrowLeft') { e.preventDefault(); onEye(clamp(eye - 0.2, -1, 1)); }
+          if (e.key === 'ArrowRight') { e.preventDefault(); onEye(clamp(eye + 0.2, -1, 1)); }
+        }}>
+        <rect x={20} y={174} width={200} height={30} fill="transparent" />
+        <ellipse cx={120 + eye * 90} cy={188} rx={14} ry={8} fill="#FFFFFF" stroke={LAB_COLORS.navy} strokeWidth={1.5} />
+        <circle cx={120 + eye * 90} cy={188} r={4} fill={LAB_COLORS.navy} />
+      </g>
+    </svg>
+  );
+};
+
+/* ── Lab ──────────────────────────────────────────────────────────────────── */
 
 export default function ConcaveMirrorLab() {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const animRef = useRef<number>(0);
-
-  // Optical bench physical setup
-  // Total bench length: 100 cm
-  // Mirror fixed at 85 cm mark
-  // Focal length: f = 15 cm (Radius of curvature R = 30 cm)
-  const BENCH_LENGTH = 100; // cm
-  const MIRROR_BENCH_POS = 85.0; // cm mark on bench
-  const FOCAL_LENGTH = 15.0; // cm (magnitude)
-
-  // Internal physical state in ref
-  const simState = useRef({
-    candleBenchPos: 45.0, // cm mark on bench (so u = 85 - 45 = 40 cm)
-    screenBenchPos: 61.0, // cm mark on bench (dragged by student)
-    objectType: 'candle' as ObjectType,
-    showRays: true,
-    activeDrag: null as 'candle' | 'screen' | null,
-    dragOffset: 0,
-    time: 0,
-    rayDashOffset: 0,
-  });
-
-  // UI state for React shell
-  const [uiState, setUiState] = useState({
-    candleBenchPos: 45.0,
-    screenBenchPos: 61.0,
-    objectType: 'candle' as ObjectType,
-    showRays: true,
-    u: 40.0,
-    v_calc: 24.0,
-    v_bench_ideal: 61.0,
-    magnification: -0.6,
-    isReal: true,
-    isFocusSharp: false,
-    nature: 'Real, Inverted, Diminished',
-  });
-
-  const [observations, setObservations] = useState<ObservationRow[]>([]);
-  const [activeTab, setActiveTab] = useState<'controls' | 'table' | 'theory'>('controls');
-
-  // Compute optical formula values
-  const computeOptics = useCallback(() => {
-    const s = simState.current;
-    // Sign convention: Light goes from left to right towards mirror.
-    // Mirror is at MIRROR_BENCH_POS.
-    // Object is to the left of mirror: u is negative in Cartesian, but distance d_u = MIRROR_BENCH_POS - candleBenchPos
-    const d_u = Math.max(2.0, MIRROR_BENCH_POS - s.candleBenchPos);
-    const u_cartesian = -d_u;
-    const f_cartesian = -FOCAL_LENGTH;
-
-    // Mirror formula: 1/v + 1/u = 1/f => 1/v = 1/f - 1/u => v = (u * f) / (u - f)
-    let v_cartesian = (u_cartesian * f_cartesian) / (u_cartesian - f_cartesian);
-    const isReal = v_cartesian < 0;
-
-    // Distance of real image from mirror (towards left)
-    const d_v = isReal ? -v_cartesian : v_cartesian;
-    const idealScreenBenchPos = isReal ? MIRROR_BENCH_POS - d_v : -1;
-
-    // Magnification m = -v/u
-    const m = -v_cartesian / u_cartesian;
-
-    // Check focus sharpness: screen is close to ideal image position
-    const isFocusSharp = isReal && Math.abs(s.screenBenchPos - idealScreenBenchPos) < 0.6;
-
-    let nature = '';
-    if (d_u > 2 * FOCAL_LENGTH + 0.5) {
-      nature = 'Real, Inverted, Diminished';
-    } else if (Math.abs(d_u - 2 * FOCAL_LENGTH) <= 0.5) {
-      nature = 'Real, Inverted, Same Size';
-    } else if (d_u > FOCAL_LENGTH + 0.5 && d_u < 2 * FOCAL_LENGTH) {
-      nature = 'Real, Inverted, Magnified';
-    } else if (Math.abs(d_u - FOCAL_LENGTH) <= 0.5) {
-      nature = 'Real, Inverted, at Infinity';
-    } else {
-      nature = 'Virtual, Erect, Magnified (Behind Mirror)';
-    }
-
-    return {
-      d_u,
-      d_v: Math.min(200, Math.abs(d_v)),
-      idealScreenBenchPos,
-      m,
-      isReal,
-      isFocusSharp,
-      nature,
-    };
+  const svgRef = useRef<SVGSVGElement>(null);
+  const kit = useAssembly(ITEM_IDS);
+  const err = useMemo(() => {
+    const r = seeded((Date.now() & 0xffff) + 13);
+    return { pole: 0.3 + 0.4 * r(), obj: (r() - 0.5) * 0.6, img: (r() - 0.5) * 0.6 };
   }, []);
+  const [pos, setPos] = useState({ obj: 52, img: 40 });
+  const [eye, setEye] = useState(0);
+  const [checked, setChecked] = useState(false);
+  const [rays, setRays] = useState(false);
+  const [cu, setCu] = useState<number | null>(null);
+  const [cv, setCv] = useState<number | null>(null);
+  const [mirrorRead, setMirrorRead] = useState<number | null>(null);
+  const [f1, setF1] = useState('');
+  const [f2, setF2] = useState('');
+  const [readings, setReadings] = useState<Reading[]>([]);
+  const [msg, setMsg] = useState('');
 
-  const syncUI = useCallback(() => {
-    const s = simState.current;
-    const { d_u, d_v, idealScreenBenchPos, m, isReal, isFocusSharp, nature } = computeOptics();
+  const pole = MIRROR_AT - err.pole;          // pole is in front (left) of the pointer
+  const tipO = pos.obj + err.obj, tipI = pos.img + err.img;
+  const phase: Phase = !kit.done ? 'setup' : cu === null ? 'indexU' : cv === null ? 'indexV' : 'perform';
 
-    setUiState({
-      candleBenchPos: Number(s.candleBenchPos.toFixed(1)),
-      screenBenchPos: Number(s.screenBenchPos.toFixed(1)),
-      objectType: s.objectType,
-      showRays: s.showRays,
-      u: Number(d_u.toFixed(1)),
-      v_calc: Number(d_v.toFixed(1)),
-      v_bench_ideal: Number(idealScreenBenchPos.toFixed(1)),
-      magnification: Number(m.toFixed(2)),
-      isReal,
-      isFocusSharp,
-      nature,
+  const u = pole - tipO;
+  const real = u > F_TRUE + 0.05;
+  const v = real ? (u * F_TRUE) / (u - F_TRUE) : Infinity;
+  const onBench = real && pole - v > 1;
+  const s = pole - tipI;
+  const gap = onBench ? s - v : 0;
+  const m = real ? v / u : 1;
+
+  const contactU = phase === 'indexU' && Math.abs(tipO - (pole - ROD)) < 0.05;
+  const contactV = phase === 'indexV' && Math.abs(tipI - (pole - ROD)) < 0.05;
+
+  const move = (id: string, cm: number) => {
+    setChecked(false);
+    setPos(p => {
+      const lim = (tipOff: number) => (phase === 'indexU' && id === 'obj') || (phase === 'indexV' && id === 'img')
+        ? pole - ROD - tipOff : MIRROR_AT - 3;
+      return id === 'obj' ? { ...p, obj: clamp(cm, 1, lim(err.obj)) } : { ...p, img: clamp(cm, 1, lim(err.img)) };
     });
-  }, [computeOptics]);
-
-  // Main Canvas Rendering Loop
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const s = simState.current;
-    const W = canvas.width;
-    const H = canvas.height;
-
-    s.time += 0.05;
-    s.rayDashOffset = (s.rayDashOffset - 0.8) % 20;
-
-    const { d_u, d_v, idealScreenBenchPos, m, isReal, isFocusSharp } = computeOptics();
-
-    // ── 1. Lab Bench Background ──
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, W, H);
-
-    // Subtle dot grid
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.04)';
-    for (let x = 15; x < W; x += 22) {
-      for (let y = 15; y < H; y += 22) {
-        ctx.beginPath();
-        ctx.arc(x, y, 1.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // ── Coordinate Mapping ──
-    // Bench rail runs from benchXStart (5cm mark) to benchXEnd (95cm mark)
-    const benchXStart = 70;
-    const benchXEnd = W - 70;
-    const benchW = benchXEnd - benchXStart;
-    const benchY = H / 2 + 65; // Height of the bench rails
-
-    const cmToPx = (benchCm: number) => {
-      const clamped = Math.max(0, Math.min(BENCH_LENGTH, benchCm));
-      return benchXStart + (clamped / BENCH_LENGTH) * benchW;
-    };
-
-    const pxToCm = (px: number) => {
-      const norm = (px - benchXStart) / benchW;
-      return Math.max(0, Math.min(BENCH_LENGTH, norm * BENCH_LENGTH));
-    };
-
-    const mirrorX = cmToPx(MIRROR_BENCH_POS);
-    const candleX = cmToPx(s.candleBenchPos);
-    const screenX = cmToPx(s.screenBenchPos);
-    const idealImageX = cmToPx(idealScreenBenchPos);
-    const focusX = cmToPx(MIRROR_BENCH_POS - FOCAL_LENGTH);
-    const centerCurvX = cmToPx(MIRROR_BENCH_POS - 2 * FOCAL_LENGTH);
-
-    const principalAxisY = benchY - 110; // Optical axis height
-    const objHeight = 50; // Object height in px
-
-    // ── 2. Optical Bench 3D Dual Rails ──
-    ctx.save();
-    // Drop shadow
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.15)';
-    ctx.shadowBlur = 12;
-    ctx.shadowOffsetY = 10;
-
-    // Bench Wooden Base Bed
-    const bedGrad = ctx.createLinearGradient(benchXStart - 20, benchY, benchXStart - 20, benchY + 36);
-    bedGrad.addColorStop(0, '#CBD5E1');
-    bedGrad.addColorStop(0.3, '#E2E8F0');
-    bedGrad.addColorStop(0.7, '#94A3B8');
-    bedGrad.addColorStop(1, '#64748B');
-
-    ctx.fillStyle = bedGrad;
-    ctx.beginPath();
-    ctx.roundRect(benchXStart - 20, benchY + 8, benchW + 40, 28, 4);
-    ctx.fill();
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Dual Stainless Steel Polished Rails
-    const railY1 = benchY;
-    const railY2 = benchY + 12;
-
-    [railY1, railY2].forEach(ry => {
-      const railGrad = ctx.createLinearGradient(0, ry - 3, 0, ry + 5);
-      railGrad.addColorStop(0, '#FFFFFF');
-      railGrad.addColorStop(0.5, '#CBD5E1');
-      railGrad.addColorStop(1, '#475569');
-      ctx.fillStyle = railGrad;
-      ctx.beginPath();
-      ctx.roundRect(benchXStart - 15, ry - 3, benchW + 30, 7, 2);
-      ctx.fill();
-      ctx.strokeStyle = '#64748B';
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
-    });
-
-    // Metre Scale Painted Along Rails (0 to 100 cm)
-    ctx.fillStyle = '#0F172A';
-    ctx.strokeStyle = '#0F172A';
-    ctx.font = '8px "JetBrains Mono", monospace';
-    ctx.textAlign = 'center';
-
-    for (let cm = 0; cm <= 100; cm += 2) {
-      const mx = cmToPx(cm);
-      const isMajor = cm % 10 === 0;
-      const isHalf = cm % 5 === 0;
-      const tickH = isMajor ? 8 : isHalf ? 5 : 3;
-
-      ctx.lineWidth = isMajor ? 1.2 : 0.6;
-      ctx.beginPath();
-      ctx.moveTo(mx, benchY + 22);
-      ctx.lineTo(mx, benchY + 22 + tickH);
-      ctx.stroke();
-
-      if (isMajor) {
-        ctx.fillText(`${cm}`, mx, benchY + 34);
-      }
-    }
-    ctx.restore();
-
-    // ── 3. Principal Optical Axis Line ──
-    ctx.save();
-    ctx.strokeStyle = 'rgba(100, 116, 139, 0.4)';
-    ctx.lineWidth = 1.2;
-    ctx.setLineDash([6, 4]);
-    ctx.beginPath();
-    ctx.moveTo(benchXStart - 20, principalAxisY);
-    ctx.lineTo(mirrorX + 60, principalAxisY);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Cardinal Points on Principal Axis: F, C, P
-    const drawPoint = (px: number, label: string, color: string) => {
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.arc(px, principalAxisY, 3.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      ctx.font = 'bold 10px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(label, px, principalAxisY + 16);
-    };
-
-    drawPoint(mirrorX, 'P (Pole)', '#0EA5E9');
-    drawPoint(focusX, 'F (Focus: 15cm)', '#10B981');
-    drawPoint(centerCurvX, 'C (Curvature: 30cm)', '#6366F1');
-    ctx.restore();
-
-    // ── 4. Concave Mirror Mount at mirrorX ──
-    ctx.save();
-    // Upright Stand Base Rider on bench
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.2)';
-    ctx.shadowBlur = 10;
-    ctx.shadowOffsetY = 6;
-
-    const standGrad = ctx.createLinearGradient(mirrorX - 16, benchY, mirrorX + 16, benchY);
-    standGrad.addColorStop(0, '#64748B');
-    standGrad.addColorStop(0.5, '#CBD5E1');
-    standGrad.addColorStop(1, '#334155');
-
-    // Heavy cast iron rider on rail
-    ctx.fillStyle = standGrad;
-    ctx.beginPath();
-    ctx.roundRect(mirrorX - 14, benchY - 14, 28, 30, 4);
-    ctx.fill();
-    ctx.strokeStyle = '#1E293B';
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-
-    // Upright vertical rod
-    ctx.fillRect(mirrorX - 4, principalAxisY - 10, 8, benchY - principalAxisY - 4);
-
-    // Circular Concave Mirror Frame
-    const mirrorRadius = 60;
-    const arcRadius = 140;
-
-    // Mirror back shell (Silvered Concave)
-    ctx.beginPath();
-    ctx.arc(mirrorX + arcRadius - 4, principalAxisY, arcRadius, Math.PI * 0.82, Math.PI * 1.18);
-    ctx.strokeStyle = '#94A3B8';
-    ctx.lineWidth = 8;
-    ctx.stroke();
-
-    // Polished Front Reflective Surface
-    ctx.beginPath();
-    ctx.arc(mirrorX + arcRadius, principalAxisY, arcRadius, Math.PI * 0.82, Math.PI * 1.18);
-    ctx.strokeStyle = '#38BDF8';
-    ctx.lineWidth = 3;
-    ctx.shadowColor = 'rgba(56, 189, 248, 0.6)';
-    ctx.shadowBlur = 8;
-    ctx.stroke();
-
-    // Silver coating hatched teeth on back of mirror
-    ctx.strokeStyle = '#64748B';
-    ctx.lineWidth = 1.2;
-    ctx.shadowBlur = 0;
-    for (let a = Math.PI * 0.83; a <= Math.PI * 1.17; a += 0.04) {
-      const sx = mirrorX + arcRadius - 4 + Math.cos(a) * arcRadius;
-      const sy = principalAxisY + Math.sin(a) * arcRadius;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(sx + 6, sy + (sy > principalAxisY ? 4 : -4));
-      ctx.stroke();
-    }
-
-    // Mirror label badge
-    ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 9px "Plus Jakarta Sans", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('CONCAVE MIRROR (f = -15 cm)', mirrorX, benchY - 22);
-    ctx.restore();
-
-    // ── 5. Draggable Object Rider (Candle / Arrow / Letter F) ──
-    ctx.save();
-    // Stand Rider on Rail
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.2)';
-    ctx.shadowBlur = 8;
-    ctx.shadowOffsetY = 6;
-
-    ctx.fillStyle = s.activeDrag === 'candle' ? '#0EA5E9' : '#475569';
-    ctx.beginPath();
-    ctx.roundRect(candleX - 12, benchY - 12, 24, 28, 4);
-    ctx.fill();
-    ctx.strokeStyle = '#1E293B';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Vertical Stand Rod
-    ctx.fillStyle = '#64748B';
-    ctx.fillRect(candleX - 3, principalAxisY, 6, benchY - principalAxisY - 12);
-
-    // Render Object Above Axis
-    const objTipY = principalAxisY - objHeight;
-
-    if (s.objectType === 'candle') {
-      // Wax Candle Cylinder
-      const waxGrad = ctx.createLinearGradient(candleX - 8, principalAxisY, candleX + 8, principalAxisY);
-      waxGrad.addColorStop(0, '#FEF3C7');
-      waxGrad.addColorStop(0.5, '#FDE68A');
-      waxGrad.addColorStop(1, '#D97706');
-      ctx.fillStyle = waxGrad;
-      ctx.beginPath();
-      ctx.roundRect(candleX - 7, principalAxisY - 34, 14, 34, 2);
-      ctx.fill();
-      ctx.strokeStyle = '#B45309';
-      ctx.stroke();
-
-      // Candle Wick
-      ctx.strokeStyle = '#1E293B';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(candleX, principalAxisY - 34);
-      ctx.lineTo(candleX, principalAxisY - 40);
-      ctx.stroke();
-
-      // Flickering Animated Flame
-      const flicker = Math.sin(s.time * 9) * 2;
-      const flameH = 16 + flicker;
-      const flameW = 8 + Math.cos(s.time * 7) * 1.5;
-
-      ctx.shadowColor = '#F59E0B';
-      ctx.shadowBlur = 18;
-
-      const flameGrad = ctx.createRadialGradient(
-        candleX,
-        principalAxisY - 44,
-        2,
-        candleX,
-        principalAxisY - 44,
-        flameH
-      );
-      flameGrad.addColorStop(0, '#FFFFFF');
-      flameGrad.addColorStop(0.2, '#FEF08A');
-      flameGrad.addColorStop(0.6, '#F59E0B');
-      flameGrad.addColorStop(1, 'rgba(220, 38, 38, 0)');
-
-      ctx.fillStyle = flameGrad;
-      ctx.beginPath();
-      ctx.ellipse(candleX, principalAxisY - 44, flameW / 2, flameH / 2, 0, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (s.objectType === 'arrow') {
-      // Upright Luminous Arrow
-      ctx.strokeStyle = '#0EA5E9';
-      ctx.fillStyle = '#0EA5E9';
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.moveTo(candleX, principalAxisY);
-      ctx.lineTo(candleX, objTipY);
-      ctx.stroke();
-
-      // Arrow Head
-      ctx.beginPath();
-      ctx.moveTo(candleX, objTipY - 4);
-      ctx.lineTo(candleX - 8, objTipY + 10);
-      ctx.lineTo(candleX + 8, objTipY + 10);
-      ctx.closePath();
-      ctx.fill();
-    } else if (s.objectType === 'letterF') {
-      // Letter "F" object
-      ctx.fillStyle = '#0EA5E9';
-      ctx.font = 'bold 44px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('F', candleX, principalAxisY - 4);
-    }
-
-    // Object Label
-    ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 9px "Plus Jakarta Sans", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(`OBJECT (u = ${d_u.toFixed(1)} cm)`, candleX, benchY - 18);
-    ctx.restore();
-
-    // ── 6. Principal Rays (Ray Optics) ──
-    if (s.showRays) {
-      ctx.save();
-      const tipY = objTipY;
-
-      // Ray 1: Parallel to Axis -> Reflects through F [Sky Blue #0EA5E9]
-      ctx.strokeStyle = '#0EA5E9';
-      ctx.lineWidth = 1.8;
-      ctx.setLineDash([6, 4]);
-      ctx.lineDashOffset = s.rayDashOffset;
-
-      // Incident ray
-      ctx.beginPath();
-      ctx.moveTo(candleX, tipY);
-      ctx.lineTo(mirrorX, tipY);
-      ctx.stroke();
-
-      // Reflected ray through F
-      const slope1 = (tipY - principalAxisY) / (mirrorX - focusX);
-      ctx.beginPath();
-      ctx.moveTo(mirrorX, tipY);
-      ctx.lineTo(mirrorX - 450, tipY - slope1 * 450);
-      ctx.stroke();
-
-      // Ray 2: Through C -> Reflects back on itself [Red #EF4444]
-      ctx.strokeStyle = '#EF4444';
-      const slope2 = (tipY - principalAxisY) / (candleX - centerCurvX);
-      const mirrorHitY2 = principalAxisY + slope2 * (mirrorX - centerCurvX);
-
-      ctx.beginPath();
-      ctx.moveTo(candleX, tipY);
-      ctx.lineTo(mirrorX, mirrorHitY2);
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.moveTo(mirrorX, mirrorHitY2);
-      ctx.lineTo(mirrorX - 450, mirrorHitY2 - slope2 * 450);
-      ctx.stroke();
-
-      // Ray 3: Through F -> Reflects Parallel to Axis [Green #10B981]
-      ctx.strokeStyle = '#10B981';
-      const slope3 = (tipY - principalAxisY) / (candleX - focusX);
-      const mirrorHitY3 = principalAxisY + slope3 * (mirrorX - focusX);
-
-      ctx.beginPath();
-      ctx.moveTo(candleX, tipY);
-      ctx.lineTo(mirrorX, mirrorHitY3);
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.moveTo(mirrorX, mirrorHitY3);
-      ctx.lineTo(mirrorX - 450, mirrorHitY3);
-      ctx.stroke();
-
-      ctx.setLineDash([]);
-      ctx.restore();
-    }
-
-    // ── 7. Draggable Screen Rider & Image Formation ──
-    ctx.save();
-    // Screen Stand Base Rider on Rail
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.2)';
-    ctx.shadowBlur = 8;
-    ctx.shadowOffsetY = 6;
-
-    ctx.fillStyle = isFocusSharp ? '#10B981' : s.activeDrag === 'screen' ? '#0EA5E9' : '#64748B';
-    ctx.beginPath();
-    ctx.roundRect(screenX - 12, benchY - 12, 24, 28, 4);
-    ctx.fill();
-    ctx.strokeStyle = '#1E293B';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Screen vertical stand rod
-    ctx.fillStyle = '#475569';
-    ctx.fillRect(screenX - 3, principalAxisY - 50, 6, benchY - principalAxisY + 38);
-
-    // Screen White Card Surface
-    const screenW = 24;
-    const screenH = 90;
-    const screenY = principalAxisY - screenH / 2;
-
-    const screenGrad = ctx.createLinearGradient(screenX - screenW / 2, screenY, screenX + screenW / 2, screenY);
-    screenGrad.addColorStop(0, '#FFFFFF');
-    screenGrad.addColorStop(0.5, '#F8FAFC');
-    screenGrad.addColorStop(1, '#E2E8F0');
-
-    ctx.fillStyle = screenGrad;
-    ctx.beginPath();
-    ctx.roundRect(screenX - screenW / 2, screenY, screenW, screenH, 3);
-    ctx.fill();
-
-    // Glowing Focus Ring when in sharp focus
-    if (isFocusSharp) {
-      ctx.strokeStyle = '#10B981';
-      ctx.lineWidth = 3;
-      ctx.shadowColor = '#10B981';
-      ctx.shadowBlur = 12;
-      ctx.stroke();
-    } else {
-      ctx.strokeStyle = '#94A3B8';
-      ctx.lineWidth = 1.2;
-      ctx.shadowBlur = 0;
-      ctx.stroke();
-    }
-
-    // Image Projected on Screen (Real vs Defocused Blur)
-    if (isReal && idealScreenBenchPos > 0) {
-      const distFromFocusCm = Math.abs(s.screenBenchPos - idealScreenBenchPos);
-      const imgHeight = Math.abs(objHeight * m);
-
-      // Blur radius increases with distance from focus
-      const blurAlpha = Math.max(0.15, Math.min(1.0, 1.0 - distFromFocusCm * 0.08));
-      const blurRadiusPx = distFromFocusCm * 2.5;
-
-      ctx.save();
-      ctx.translate(screenX, principalAxisY);
-      ctx.scale(1, -1); // Inverted real image!
-
-      if (s.objectType === 'candle') {
-        // Inverted Flame Image on screen
-        ctx.shadowColor = '#F59E0B';
-        ctx.shadowBlur = 6 + blurRadiusPx;
-        ctx.globalAlpha = blurAlpha;
-
-        const imgFlameH = 14 * Math.abs(m) + blurRadiusPx;
-        const imgFlameW = 8 * Math.abs(m) + blurRadiusPx;
-
-        const flameGrad = ctx.createRadialGradient(0, 20 * Math.abs(m), 1, 0, 20 * Math.abs(m), imgFlameH);
-        flameGrad.addColorStop(0, '#FFFFFF');
-        flameGrad.addColorStop(0.3, '#FEF08A');
-        flameGrad.addColorStop(0.8, '#F59E0B');
-        flameGrad.addColorStop(1, 'rgba(220, 38, 38, 0)');
-
-        ctx.fillStyle = flameGrad;
-        ctx.beginPath();
-        ctx.ellipse(0, 20 * Math.abs(m), imgFlameW / 2, imgFlameH / 2, 0, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (s.objectType === 'arrow') {
-        ctx.strokeStyle = `rgba(14, 165, 233, ${blurAlpha})`;
-        ctx.fillStyle = `rgba(14, 165, 233, ${blurAlpha})`;
-        ctx.lineWidth = 3 + blurRadiusPx * 0.5;
-        ctx.beginPath();
-        ctx.moveTo(0, 0);
-        ctx.lineTo(0, imgHeight);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(0, imgHeight + 4);
-        ctx.lineTo(-6, imgHeight - 8);
-        ctx.lineTo(6, imgHeight - 8);
-        ctx.closePath();
-        ctx.fill();
-      } else if (s.objectType === 'letterF') {
-        ctx.fillStyle = `rgba(14, 165, 233, ${blurAlpha})`;
-        ctx.font = `bold ${Math.round(44 * Math.abs(m))}px "Plus Jakarta Sans", sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.fillText('F', 0, imgHeight);
-      }
-      ctx.restore();
-    }
-
-    // Screen Label
-    ctx.fillStyle = isFocusSharp ? '#10B981' : '#0F172A';
-    ctx.font = 'bold 9px "Plus Jakarta Sans", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(`SCREEN (${s.screenBenchPos.toFixed(1)} cm)`, screenX, benchY - 18);
-    ctx.restore();
-
-    // ── 8. Virtual Image Display when u < f ──
-    if (!isReal) {
-      const virtImageX = mirrorX + cmToPx(d_v) - benchXStart;
-      const virtHeight = objHeight * Math.abs(m);
-
-      ctx.save();
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.6)';
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.4)';
-      ctx.setLineDash([4, 4]);
-
-      // Erect dashed virtual image behind mirror
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.moveTo(virtImageX, principalAxisY);
-      ctx.lineTo(virtImageX, principalAxisY - virtHeight);
-      ctx.stroke();
-
-      ctx.font = 'bold 9px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('VIRTUAL IMAGE (Behind Mirror)', virtImageX, principalAxisY - virtHeight - 8);
-      ctx.setLineDash([]);
-      ctx.restore();
-    }
-
-    // ── 9. On-Canvas Status Banner ──
-    if (isFocusSharp) {
-      ctx.save();
-      ctx.fillStyle = '#DCFCE7';
-      ctx.strokeStyle = '#10B981';
-      ctx.lineWidth = 1.5;
-      ctx.shadowColor = 'rgba(16, 185, 129, 0.3)';
-      ctx.shadowBlur = 10;
-      ctx.beginPath();
-      ctx.roundRect(W / 2 - 130, 24, 260, 34, 17);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = '#15803D';
-      ctx.font = 'bold 12px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('✨ Sharp Real Image in Focus!', W / 2, 45);
-      ctx.restore();
-    }
-  }, [computeOptics]);
-
-  // RequestAnimationFrame Loop
-  useEffect(() => {
-    let running = true;
-    const loop = () => {
-      if (!running) return;
-      draw();
-      animRef.current = requestAnimationFrame(loop);
-    };
-    animRef.current = requestAnimationFrame(loop);
-
-    return () => {
-      running = false;
-      cancelAnimationFrame(animRef.current);
-    };
-  }, [draw]);
-
-  // Pointer Interaction Handlers for Dragging Candle / Screen
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const x = (e.clientX - rect.left) * scaleX;
-    const y = (e.clientY - rect.top) * scaleY;
-
-    const s = simState.current;
-    const benchXStart = 70;
-    const benchXEnd = canvas.width - 70;
-    const benchW = benchXEnd - benchXStart;
-
-    const cmToPx = (cm: number) => benchXStart + (cm / BENCH_LENGTH) * benchW;
-    const candleX = cmToPx(s.candleBenchPos);
-    const screenX = cmToPx(s.screenBenchPos);
-    const benchY = canvas.height / 2 + 65;
-
-    // Check click on Candle Rider
-    if (Math.abs(x - candleX) < 22 && y >= benchY - 140 && y <= benchY + 30) {
-      s.activeDrag = 'candle';
-      s.dragOffset = x - candleX;
-      canvas.setPointerCapture(e.pointerId);
+  };
+  const railProps = useRailDrag(svgRef, move);
+  const onEye = (e: number) => { setEye(e); if (Math.abs(e) >= 0.6) setChecked(true); };
+
+  const resetAll = () => {
+    kit.reset(); setPos({ obj: 52, img: 40 }); setEye(0); setChecked(false); setCu(null); setCv(null);
+    setMirrorRead(null); setF1(''); setF2(''); setReadings([]); setMsg('');
+  };
+
+  const submitIndexU = () => {
+    if (!contactU) { setMsg('Slide the object needle until its tip just touches the end of the index rod.'); return; }
+    const a = checkReading(f1, MIRROR_AT), b = checkReading(f2, pos.obj);
+    if (!a.ok || !b.ok) { setMsg(`Re-read the scale under the ${!a.ok ? 'mirror' : 'object needle'} pointer (magnifier, least count 0.1 cm).`); return; }
+    const corr = round1(ROD - (a.value - b.value));
+    setMirrorRead(a.value); setCu(corr); setF1(''); setF2('');
+    setMsg(`Observed separation ${(a.value - b.value).toFixed(1)} cm, rod ${ROD.toFixed(1)} cm → index correction for u = ${corr >= 0 ? '+' : ''}${corr.toFixed(1)} cm. Now slide the image needle up to the rod.`);
+  };
+  const submitIndexV = () => {
+    if (!contactV) { setMsg('Slide the image needle until its tip just touches the end of the index rod.'); return; }
+    const b = checkReading(f2, pos.img);
+    if (!b.ok || mirrorRead === null) { setMsg('Re-read the scale under the image needle pointer (magnifier, 0.1 cm).'); return; }
+    const corr = round1(ROD - (mirrorRead - b.value));
+    setCv(corr); setF2(''); setPos({ obj: 45, img: 30 }); setChecked(false);
+    setMsg(`Index correction for v = ${corr >= 0 ? '+' : ''}${corr.toFixed(1)} cm. Rod removed. Place the object needle beyond the centre of curvature and locate its image.`);
+  };
+
+  const record = () => {
+    if (!real) { setMsg(`The object needle is within the focal length (u ≈ ${u.toFixed(1)} cm): the image is virtual, behind the mirror. Move it farther away.`); return; }
+    if (!onBench) { setMsg('The image is beyond the end of the bench. Move the object needle farther from the mirror.'); return; }
+    if (!checked) { setMsg('Check for parallax first: move your eye fully left and right in the eye view.'); return; }
+    if (Math.abs(gap) > PARALLAX_OK) { setMsg(`There is still parallax — the tips separate when you move your eye. Move the image needle ${gap > 0 ? 'towards' : 'away from'} the mirror.`); return; }
+    const a = checkReading(f1, pos.obj), b = checkReading(f2, pos.img);
+    if (!a.ok || !b.ok || mirrorRead === null || cu === null || cv === null) {
+      setMsg(`Your ${!a.ok ? 'object needle' : 'image needle'} reading does not match the scale. Read it again under the red pointer.`);
       return;
     }
-
-    // Check click on Screen Rider
-    if (Math.abs(x - screenX) < 22 && y >= benchY - 140 && y <= benchY + 30) {
-      s.activeDrag = 'screen';
-      s.dragOffset = x - screenX;
-      canvas.setPointerCapture(e.pointerId);
-    }
+    const uu = round1(mirrorRead - a.value + cu), vv = round1(mirrorRead - b.value + cv);
+    if (readings.some(r => Math.abs(r.u - uu) < 1.5)) { setMsg('You already have a reading near this object distance. Move the object needle by at least 2 cm.'); return; }
+    setReadings(r => [...r, { obj: a.value, img: b.value, u: uu, v: vv, f: (uu * vv) / (uu + vv) }]);
+    setF1(''); setF2(''); setChecked(false);
+    setMsg(`Recorded u = −${uu.toFixed(1)} cm, v = −${vv.toFixed(1)} cm. Move the object needle and repeat.`);
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const x = (e.clientX - rect.left) * scaleX;
-    const y = (e.clientY - rect.top) * scaleY;
+  const pts = readings.map(r => ({ x: 1 / r.u, y: 1 / r.v }));
+  const fMean = readings.length ? readings.reduce((a, r) => a + r.f, 0) / readings.length : 0;
+  const fGraph = readings.length >= 3 ? focalFromGraph(pts) : null;
+  const done = readings.length >= MIN_READINGS;
+  const errPct = (x: number) => (Math.abs(x - F_TRUE) / F_TRUE) * 100;
 
-    const s = simState.current;
-    const benchXStart = 70;
-    const benchXEnd = canvas.width - 70;
-    const benchW = benchXEnd - benchXStart;
-    const pxToCm = (px: number) => Math.max(5, Math.min(MIRROR_BENCH_POS - 2, ((px - benchXStart) / benchW) * BENCH_LENGTH));
+  const stepIdx = phase === 'setup' ? 0 : phase !== 'perform' ? 1
+    : done ? 6 : readings.length > 0 ? 5 : !onBench ? 2 : Math.abs(gap) <= PARALLAX_OK && checked ? 4 : 3;
 
-    if (s.activeDrag === 'candle') {
-      s.candleBenchPos = pxToCm(x - s.dragOffset);
-      syncUI();
-    } else if (s.activeDrag === 'screen') {
-      s.screenBenchPos = pxToCm(x - s.dragOffset);
-      syncUI();
-    } else {
-      const cmToPx = (cm: number) => benchXStart + (cm / BENCH_LENGTH) * benchW;
-      const candleX = cmToPx(s.candleBenchPos);
-      const screenX = cmToPx(s.screenBenchPos);
-      const benchY = canvas.height / 2 + 65;
+  const hint = (() => {
+    if (phase === 'setup') return `Set up the optical bench: drag each item from the shelf onto its glowing outline (${kit.count}/${kit.total}).`;
+    if (phase === 'indexU') return contactU
+      ? 'The needle tip touches the rod. Read the mirror and object-needle pointers in the magnifier and enter them.'
+      : 'Index correction: slide the object needle (red head) right until its tip just touches the end of the index rod.';
+    if (phase === 'indexV') return contactV
+      ? 'The image needle touches the rod. Read its pointer and enter it.'
+      : 'Now slide the image needle (blue head) right until its tip touches the end of the index rod.';
+    if (!real) return 'Object needle is inside the focal length — its image is virtual. Slide it farther from the mirror.';
+    if (!onBench) return 'The image forms beyond the bench. Move the object needle farther from the mirror (beyond C ≈ 30 cm).';
+    if (!checked) return 'Look into the mirror (eye view) and drag your eye fully left and right: do the two tips separate?';
+    if (Math.abs(gap) > PARALLAX_OK) return 'The tips separate as your eye moves — parallax. Slide the image needle and check again until they move together.';
+    return 'No parallax: the tips move together. Read both needle pointers in the magnifier, enter them and press "Record reading".';
+  })();
 
-      if (
-        (Math.abs(x - candleX) < 22 || Math.abs(x - screenX) < 22) &&
-        y >= benchY - 140 &&
-        y <= benchY + 30
-      ) {
-        canvas.style.cursor = 'ew-resize';
-      } else {
-        canvas.style.cursor = 'default';
-      }
-    }
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const s = simState.current;
-    if (s.activeDrag) {
-      s.activeDrag = null;
-      const canvas = canvasRef.current;
-      if (canvas && canvas.hasPointerCapture(e.pointerId)) {
-        canvas.releasePointerCapture(e.pointerId);
-      }
-    }
-  };
-
-  // Preset Position Selector
-  const applyPreset = (objDistance: number) => {
-    simState.current.candleBenchPos = MIRROR_BENCH_POS - objDistance;
-    const { idealScreenBenchPos } = computeOptics();
-    if (idealScreenBenchPos > 0) {
-      simState.current.screenBenchPos = idealScreenBenchPos;
-    }
-    syncUI();
-  };
-
-  // Add Reading to Observation Table
-  const recordObservation = () => {
-    const { d_u, d_v, m, isReal, nature } = computeOptics();
-    const measured_v = Math.abs(MIRROR_BENCH_POS - simState.current.screenBenchPos);
-    const f_calc = (d_u * measured_v) / (d_u + measured_v);
-
-    const newRow: ObservationRow = {
-      srNo: observations.length + 1,
-      objectType: uiState.objectType,
-      u: Number(d_u.toFixed(1)),
-      v_calc: Number(d_v.toFixed(1)),
-      v_measured: Number(measured_v.toFixed(1)),
-      f_calc: Number(f_calc.toFixed(2)),
-      magnification: Number(m.toFixed(2)),
-      nature,
-    };
-    setObservations(prev => [...prev.slice(-7), newRow]);
-  };
+  /* Drawing */
+  const xP = cmX(pole), xO = cmX(tipO), xI = cmX(tipI);
+  const sag = 4.5;
+  const mirrorPath = `M${xP - sag} ${OB.AXIS_Y - APERTURE * VS} Q${xP + sag} ${OB.AXIS_Y} ${xP - sag} ${OB.AXIS_Y + APERTURE * VS}`;
+  const imgX = cmX(pole - v);
 
   return (
-    <div className="w-full h-full min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col p-4 md:p-6 select-none font-sans">
-      {/* Top Header Bar */}
-      <div className="flex flex-wrap justify-between items-center gap-4 mb-4 px-5 py-3.5 bg-[#111827] border border-sky-500/20 rounded-2xl shadow-xl shadow-sky-950/20">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-sky-500 to-indigo-500 flex items-center justify-center text-slate-950 font-bold text-lg shadow-md shadow-sky-500/30">
-            🔍
-          </div>
-          <div>
-            <h1 className="text-xl font-bold bg-gradient-to-r from-sky-400 via-cyan-300 to-indigo-400 bg-clip-text text-transparent">
-              Concave Mirror — Image Formation & Focal Length
-            </h1>
-            <p className="text-xs text-slate-400">
-              Karnataka PUC Physics Practicals • Optical Bench (1/v + 1/u = 1/f)
-            </p>
-          </div>
-        </div>
+    <LabShell
+      title="Concave Mirror — Focal Length by u–v (No-Parallax) Method"
+      subtitle="Set up the bench, find the index corrections, then locate the real inverted image of the object needle with the image needle by removing parallax. f = uv/(u + v)."
+      accent={LAB_COLORS.blue}
+      steps={STEPS}
+      currentStep={stepIdx}
+      hint={hint}
+      onReset={resetAll}
+      bench={
+        <svg ref={svgRef} viewBox={`0 0 ${OB.W} ${OB.H}`} className="w-full h-auto select-none" role="img" aria-label="Optical bench with concave mirror">
+          <LabDefs />
+          <LabWall width={OB.W} height={OB.H} />
+          <LabTable y={OB.TABLE_Y} width={OB.W} height={OB.H - OB.TABLE_Y} />
+          <BenchRail />
+          <PrincipalAxis />
 
-        {/* Header Live Status Badges */}
-        <div className="flex items-center gap-3 flex-wrap">
-          <div className="px-3.5 py-1.5 bg-slate-900/90 rounded-xl border border-slate-700/60 flex items-center gap-2 text-xs">
-            <span className="text-slate-400">Image Nature:</span>
-            <span className="text-emerald-400 font-semibold">{uiState.nature}</span>
-          </div>
+          {rays && phase === 'perform' && real && (
+            <g stroke="#F59E0B" strokeWidth={1} fill="none" opacity={0.85} aria-hidden>
+              <path d={`M${xO} ${OB.AXIS_Y + NEEDLE * VS} L${xP} ${OB.AXIS_Y + NEEDLE * VS} L${imgX} ${OB.AXIS_Y - NEEDLE * m * VS}`} />
+              <path d={`M${xO} ${OB.AXIS_Y + NEEDLE * VS} L${cmX(pole - 2 * F_TRUE)} ${OB.AXIS_Y} L${imgX} ${OB.AXIS_Y - NEEDLE * m * VS}`} strokeDasharray="4 3" />
+              {onBench && <line x1={imgX} x2={imgX} y1={OB.AXIS_Y} y2={OB.AXIS_Y - NEEDLE * m * VS} stroke="#F87171" strokeWidth={2} strokeDasharray="3 2" />}
+              {[['F', F_TRUE], ['C', 2 * F_TRUE]].map(([n, d]) => (
+                <g key={n as string}>
+                  <circle cx={cmX(pole - (d as number))} cy={OB.AXIS_Y} r={2.5} fill="#F59E0B" />
+                  <text x={cmX(pole - (d as number))} y={OB.AXIS_Y + 14} textAnchor="middle" fontSize={9} fill="#B45309">{n}</text>
+                </g>
+              ))}
+            </g>
+          )}
 
-          <div className="px-3.5 py-1.5 bg-sky-950/40 rounded-xl border border-sky-500/40 flex items-center gap-2 text-xs">
-            <span className="text-sky-300 font-medium">u / v:</span>
-            <span className="text-cyan-300 font-mono font-bold text-sm">
-              {uiState.u.toFixed(1)} cm / {uiState.v_calc.toFixed(1)} cm
-            </span>
-          </div>
-        </div>
-      </div>
+          {kit.placed.mirror && (
+            <Upright cm={MIRROR_AT} top={OB.AXIS_Y + APERTURE * VS + 4} label="Mirror">
+              <path d={mirrorPath} fill="none" stroke="#475569" strokeWidth={6} />
+              <path d={mirrorPath} fill="none" stroke="#E2E8F0" strokeWidth={2} transform="translate(-3 0)" />
+              <rect x={xP} y={OB.AXIS_Y + APERTURE * VS - 2} width={14} height={8} rx={2} fill="#475569" />
+            </Upright>
+          )}
 
-      {/* Main Simulation Canvas Viewport */}
-      <div className="flex-1 flex flex-col items-center justify-center relative bg-slate-900/60 border border-slate-800 rounded-2xl p-3 overflow-hidden shadow-2xl">
-        <div className="w-full max-w-5xl aspect-[960/480] relative rounded-xl overflow-hidden ring-1 ring-white/10 shadow-2xl bg-white">
-          <canvas
-            ref={canvasRef}
-            width={960}
-            height={480}
-            style={{ width: '100%', height: '100%', touchAction: 'none' }}
-            className="block select-none"
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerLeave={handlePointerUp}
-          />
-        </div>
+          {kit.placed.rod && phase === 'indexU' && <IndexRod fromCm={pole - ROD} toCm={pole} length={ROD} />}
+          {kit.placed.rod && phase === 'indexV' && <IndexRod fromCm={pole - ROD} toCm={pole} length={ROD} />}
 
-        {/* Quick Instructions Overlay */}
-        <div className="w-full max-w-5xl mt-2 px-2 flex justify-between items-center text-xs text-slate-400">
-          <span>💡 Drag the Object (Candle) and Screen along the optical bench to form sharp real images.</span>
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => {
-                simState.current.showRays = !simState.current.showRays;
-                syncUI();
-              }}
-              className="flex items-center gap-1 text-sky-400 hover:text-sky-300 transition-colors"
-            >
-              <Eye size={14} /> {uiState.showRays ? 'Hide Rays' : 'Show Rays'}
-            </button>
-            <span className="text-slate-500">Mirror at 85.0 cm • f = 15.0 cm</span>
-          </div>
-        </div>
-      </div>
+          {kit.placed.image && (
+            <Upright cm={pos.img} top={OB.AXIS_Y + NEEDLE * VS + 6} label="Image needle"
+              dragProps={railProps('img', pos.img, 'Image needle', phase === 'setup' || phase === 'indexU')}>
+              <line x1={xI} x2={xI} y1={OB.AXIS_Y} y2={OB.AXIS_Y + NEEDLE * VS} stroke="#334155" strokeWidth={1.6} />
+              <circle cx={xI} cy={OB.AXIS_Y + NEEDLE * VS + 3} r={4} fill="#2563EB" />
+              {contactV && <circle cx={xI} cy={OB.AXIS_Y} r={6} fill="none" stroke={LAB_COLORS.emerald} strokeWidth={2} />}
+            </Upright>
+          )}
+          {kit.placed.object && (
+            <Upright cm={pos.obj} top={OB.AXIS_Y + NEEDLE * VS + 6} label="Object needle"
+              dragProps={railProps('obj', pos.obj, 'Object needle', phase === 'setup' || phase === 'indexV')}>
+              <line x1={xO} x2={xO} y1={OB.AXIS_Y} y2={OB.AXIS_Y + NEEDLE * VS} stroke="#334155" strokeWidth={1.6} />
+              <circle cx={xO} cy={OB.AXIS_Y + NEEDLE * VS + 3} r={4} fill="#DC2626" />
+              {contactU && <circle cx={xO} cy={OB.AXIS_Y} r={6} fill="none" stroke={LAB_COLORS.emerald} strokeWidth={2} />}
+            </Upright>
+          )}
 
-      {/* Controls & Readings Dashboard */}
-      <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left Column: Object Presets & Object Type (5 cols) */}
-        <div className="lg:col-span-5 flex flex-col gap-3">
-          {/* Object Type Selector */}
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-lg">
-            <span className="text-xs uppercase tracking-wider text-slate-400 font-bold block mb-2.5">
-              Select Object Type
-            </span>
-            <div className="grid grid-cols-3 gap-2">
-              {[
-                { id: 'candle', label: '🕯️ Candle Flame' },
-                { id: 'arrow', label: '⬆️ Physics Arrow' },
-                { id: 'letterF', label: '🔤 Letter "F"' },
-              ].map(obj => {
-                const isSelected = uiState.objectType === obj.id;
-                return (
-                  <button
-                    key={obj.id}
-                    onClick={() => {
-                      simState.current.objectType = obj.id as ObjectType;
-                      syncUI();
-                    }}
-                    className={`py-2 px-2 rounded-xl text-xs font-semibold transition-all flex flex-col items-center gap-1 ${
-                      isSelected
-                        ? 'bg-sky-500/20 text-sky-300 border border-sky-500/60 shadow-md shadow-sky-950/40'
-                        : 'bg-slate-800/80 text-slate-400 border border-slate-700/50 hover:bg-slate-700/70 hover:text-slate-200'
-                    }`}
-                  >
-                    <span>{obj.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          <AssemblyLayer svgRef={svgRef} items={ITEMS} placed={kit.placed} onPlace={kit.place} onMessage={setMsg} shelf={OB.SHELF} />
+        </svg>
+      }
+      side={
+        <>
+          {phase === 'setup' && <SetupChecklist items={ITEMS} placed={kit.placed} />}
+          <Panel title="Hand lens on the scale (LC 0.1 cm)" icon={<Ruler size={14} />}>
+            <ScaleMagnifier marks={[
+              ...(kit.placed.object ? [{ id: 'o', label: 'Object needle', cm: pos.obj }] : []),
+              ...(kit.placed.image ? [{ id: 'i', label: 'Image needle', cm: pos.img, color: '#2563EB' }] : []),
+              ...(kit.placed.mirror ? [{ id: 'm', label: 'Mirror', cm: MIRROR_AT, color: '#475569' }] : []),
+            ]} />
+          </Panel>
 
-          {/* Quick Position Presets */}
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-lg flex flex-col gap-2.5">
-            <span className="text-xs uppercase tracking-wider text-slate-400 font-bold">Standard Presets</span>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                onClick={() => applyPreset(45)}
-                className="py-1.5 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200"
-              >
-                Beyond C (u = 45 cm)
-              </button>
-              <button
-                onClick={() => applyPreset(30)}
-                className="py-1.5 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200"
-              >
-                At C (u = 30 cm)
-              </button>
-              <button
-                onClick={() => applyPreset(22)}
-                className="py-1.5 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200"
-              >
-                Between C & F (u = 22 cm)
-              </button>
-              <button
-                onClick={() => applyPreset(10)}
-                className="py-1.5 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200"
-              >
-                Inside F (u = 10 cm, Virtual)
-              </button>
-            </div>
-
-            <button
-              onClick={() => {
-                simState.current.candleBenchPos = 45.0;
-                simState.current.screenBenchPos = 61.0;
-                syncUI();
-              }}
-              className="mt-1 py-1.5 px-3 rounded-xl text-xs font-bold bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 transition-all flex items-center justify-center gap-2"
-            >
-              <RotateCcw size={13} /> Reset Bench
-            </button>
-          </div>
-        </div>
-
-        {/* Right Column: Measurements Card & Observation Table (7 cols) */}
-        <div className="lg:col-span-7 flex flex-col gap-3">
-          {/* Live Optics Card */}
-          <div className="bg-[#111827] border border-sky-500/30 rounded-2xl p-4 shadow-xl">
-            <div className="flex justify-between items-center mb-3">
-              <h3 className="text-xs uppercase tracking-wider text-sky-400 font-bold flex items-center gap-1.5">
-                <span>📐</span> Live Optical Measurements
-              </h3>
-              <button
-                onClick={recordObservation}
-                disabled={!uiState.isReal}
-                className="py-1 px-3 bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold rounded-lg flex items-center gap-1 transition-all disabled:opacity-40 shadow-md shadow-sky-500/20"
-              >
-                <Plus size={14} /> Record Observation
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-center">
-              <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
-                <span className="text-[11px] text-slate-400 block mb-1">Object Dist (u)</span>
-                <span className="text-base font-mono font-bold text-sky-300">{uiState.u.toFixed(1)} cm</span>
-                <span className="text-[10px] text-slate-500 block">from mirror</span>
+          {phase === 'indexU' && (
+            <Panel title="Index correction for u" icon={<Calculator size={14} />}>
+              <div className="grid grid-cols-2 gap-2">
+                <NumField label="Mirror reading (cm)" value={f1} onChange={setF1} />
+                <NumField label="Object needle (cm)" value={f2} onChange={setF2} />
               </div>
+              <LabButton variant="primary" className="w-full mt-3" disabled={!contactU} onClick={submitIndexU}>Find correction</LabButton>
+            </Panel>
+          )}
+          {phase === 'indexV' && (
+            <Panel title="Index correction for v" icon={<Calculator size={14} />}>
+              <NumField label="Image needle (cm)" value={f2} onChange={setF2} />
+              <LabButton variant="primary" className="w-full mt-3" disabled={!contactV} onClick={submitIndexV}>Find correction</LabButton>
+            </Panel>
+          )}
 
-              <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
-                <span className="text-[11px] text-slate-400 block mb-1">Image Dist (v)</span>
-                <span className="text-base font-mono font-bold text-cyan-300">{uiState.v_calc.toFixed(1)} cm</span>
-                <span className="text-[10px] text-slate-500 block">calculated</span>
-              </div>
-
-              <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
-                <span className="text-[11px] text-slate-400 block mb-1">Magnification (m)</span>
-                <span className="text-base font-mono font-bold text-emerald-300">{uiState.magnification.toFixed(2)}×</span>
-                <span className="text-[10px] text-slate-500 block">-v / u</span>
-              </div>
-
-              <div className="bg-sky-950/50 border border-sky-500/40 rounded-xl p-2.5">
-                <span className="text-[11px] text-sky-300 font-semibold block mb-1">Focal Length (f)</span>
-                <span className="text-base font-mono font-bold text-sky-200">15.0 cm</span>
-                <span className="text-[10px] text-sky-400/80 block">fixed concave</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Tabbed Observation Table & Theory */}
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-lg flex-1">
-            <div className="flex gap-2 border-b border-slate-800 pb-2 mb-3 text-xs">
-              <button
-                onClick={() => setActiveTab('controls')}
-                className={`px-3 py-1 rounded-lg font-semibold transition-all ${
-                  activeTab === 'controls' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Mirror Formula & Ray Rules
-              </button>
-              <button
-                onClick={() => setActiveTab('table')}
-                className={`px-3 py-1 rounded-lg font-semibold transition-all ${
-                  activeTab === 'table' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Observation Table ({observations.length})
-              </button>
-            </div>
-
-            {activeTab === 'controls' ? (
-              <div className="space-y-2 text-xs text-slate-300">
-                <div className="p-2.5 bg-slate-900/80 rounded-xl border border-slate-800 font-mono">
-                  <div className="text-sky-400 font-bold mb-1">🔬 Mirror Formula:</div>
-                  <div>• Formula: 1/v + 1/u = 1/f  ⇒  f = (u × v) / (u + v)</div>
-                  <div>• Magnification: m = −v / u = Image Height / Object Height</div>
-                  <div>• Radius of Curvature: R = 2f = 30.0 cm</div>
-                  <div>• Cartesian Signs: Concave mirror has negative focal length (f &lt; 0). Real images are formed in front of mirror (v &lt; 0).</div>
+          {phase === 'perform' && (
+            <>
+              <Panel title="Eye view — check parallax" icon={<Eye size={14} />}>
+                <EyeView eye={eye} onEye={onEye} gapCm={gap} m={m} visible={onBench} />
+                <p className="text-xs mt-1" style={{ color: LAB_COLORS.faint }}>Drag the eye sideways. Tips that stay together = no parallax.</p>
+              </Panel>
+              <Panel title="Record reading" icon={<Crosshair size={14} />}>
+                <div className="grid grid-cols-2 gap-2">
+                  <NumField label="Object needle (cm)" value={f1} onChange={setF1} />
+                  <NumField label="Image needle (cm)" value={f2} onChange={setF2} />
                 </div>
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-[11px] text-left">
-                  <thead className="bg-slate-900/90 text-slate-400 border-b border-slate-800">
-                    <tr>
-                      <th className="py-1.5 px-2">#</th>
-                      <th className="py-1.5 px-2 font-mono">u (cm)</th>
-                      <th className="py-1.5 px-2 font-mono">v (cm)</th>
-                      <th className="py-1.5 px-2 font-mono">Calc f (cm)</th>
-                      <th className="py-1.5 px-2 font-mono">m</th>
-                      <th className="py-1.5 px-2">Image Nature</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {observations.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="text-center py-4 text-slate-500">
-                          No observations recorded yet. Align screen to sharp focus and click "Record Observation".
-                        </td>
-                      </tr>
-                    ) : (
-                      observations.map(row => (
-                        <tr key={row.srNo} className="border-b border-slate-800/60 hover:bg-slate-800/40">
-                          <td className="py-1 px-2 text-slate-400">{row.srNo}</td>
-                          <td className="py-1 px-2 font-mono">{row.u.toFixed(1)}</td>
-                          <td className="py-1 px-2 font-mono text-cyan-300">{row.v_measured.toFixed(1)}</td>
-                          <td className="py-1 px-2 font-mono text-emerald-400 font-bold">{row.f_calc.toFixed(2)}</td>
-                          <td className="py-1 px-2 font-mono">{row.magnification.toFixed(2)}</td>
-                          <td className="py-1 px-2 text-slate-300">{row.nature}</td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
+                <p className="text-xs mt-2" style={{ color: LAB_COLORS.faint }}>
+                  Mirror at {mirrorRead?.toFixed(1)} cm · index corrections: u {cu !== null && cu >= 0 ? '+' : ''}{cu?.toFixed(1)} cm, v {cv !== null && cv >= 0 ? '+' : ''}{cv?.toFixed(1)} cm
+                </p>
+                <LabButton variant="primary" className="w-full mt-3" onClick={record}>Record reading</LabButton>
+                <LabButton className="w-full mt-2" active={rays} onClick={() => setRays(r => !r)}>Ray diagram (theory)</LabButton>
+              </Panel>
+            </>
+          )}
+
+          <Panel>
+            <ReadoutGrid>
+              <Readout label="Readings" value={`${readings.length}/${MIN_READINGS}`} />
+              <Readout label="Mean f" value={readings.length ? `−${fMean.toFixed(2)}` : '—'} unit="cm" tone={done ? 'good' : 'default'} />
+            </ReadoutGrid>
+          </Panel>
+          {msg && <p className="text-sm px-1" role="status" style={{ color: LAB_COLORS.muted }}>{msg}</p>}
+        </>
+      }
+      bottom={
+        <>
+          {done && (
+            <ResultBanner title={`f = −${fMean.toFixed(2)} cm (mean of uv/(u+v))`}>
+              <p>With u, v &lt; 0 (in front of the mirror): f = uv/(u + v). Mean over {readings.length} readings: |f| = {fMean.toFixed(2)} cm, R = 2f ≈ {(2 * fMean).toFixed(1)} cm.</p>
+              {fGraph && <p>From the 1/u–1/v graph: both intercepts ≈ 1/|f| → |f| = {fGraph.toFixed(2)} cm.</p>}
+              <p>Accepted value: |f| = {F_TRUE.toFixed(1)} cm → error {errPct(fMean).toFixed(1)} %{fGraph ? ` (graph: ${errPct(fGraph).toFixed(1)} %)` : ''}. The mirror equation 1/v + 1/u = 1/f is verified when every row gives nearly the same f.</p>
+            </ResultBanner>
+          )}
+          {readings.length >= 2 && (
+            <Panel title="Graph of 1/v against 1/u (magnitudes)">
+              <div className="max-w-md"><InverseGraph pts={pts} max={0.08} /></div>
+            </Panel>
+          )}
+          <ObservationTable
+            columns={['S.No.', 'Mirror (cm)', 'Object needle (cm)', 'Image needle (cm)', 'u (cm)', 'v (cm)', 'f = uv/(u+v) (cm)', '1/|u| (cm⁻¹)', '1/|v| (cm⁻¹)']}
+            rows={readings.map((r, i) => [i + 1, (mirrorRead ?? MIRROR_AT).toFixed(1), r.obj.toFixed(1), r.img.toFixed(1),
+              `−${r.u.toFixed(1)}`, `−${r.v.toFixed(1)}`, `−${round2(r.f).toFixed(2)}`, (1 / r.u).toFixed(4), (1 / r.v).toFixed(4)])}
+            onClear={() => setReadings([])}
+            emptyText="Remove parallax, read the scale and press “Record reading”."
+          />
+        </>
+      }
+    />
   );
 }

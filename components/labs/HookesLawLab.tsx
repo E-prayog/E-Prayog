@@ -1,819 +1,481 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { RotateCcw, Plus, Trash2, Play, Pause, Sparkles, Activity, Timer } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Eye, Weight } from 'lucide-react';
+import {
+  LabShell, Panel, LabButton, ObservationTable, ResultBanner, ReadoutGrid, Readout, LAB_COLORS,
+  LabDefs, Draggable, useAnimationFrame, useSvgPoint, pointInRect,
+  AssemblyLayer, useAssembly, SetupChecklist, LabWall, LabTable, seeded,
+  type Pt, type Rect, type ShelfItem,
+} from '../labkit';
 
-interface SpringMaterial {
-  name: string;
-  springConstantK: number; // N/m
-  naturalLengthCm: number; // cm
-  color: string;
+/* ── Physics model ────────────────────────────────────────────────────────────
+ * Helical spring, F = k·x within the elastic limit. Slotted masses are 50 g
+ * nominal with a ±0.5 g manufacturing tolerance (fixed per session), so the
+ * student's F = (nominal m)·g carries the same small scatter as a real lab.
+ * Beyond the elastic limit the spring yields (extra extension) and keeps a
+ * permanent set after unloading. The hanger bounces with the true spring–mass
+ * dynamics ω = √(k/m) and light air damping, and must come to rest before a
+ * reading. The pointer sits 1 cm in front of the scale, so an eye that is not
+ * level with it sees a shifted (parallax) reading.
+ */
+
+type SpringId = 'steel' | 'soft' | 'stiff';
+type Dir = 'loading' | 'unloading';
+
+interface SpringInfo { id: SpringId; name: string; k: number; maxLoad: number; color: string }
+
+/** k in N/m; maxLoad = elastic limit as slotted load (g). */
+const SPRINGS: Record<SpringId, SpringInfo> = {
+  steel: { id: 'steel', name: 'Steel spring', k: 25, maxLoad: 300, color: '#64748B' },
+  soft: { id: 'soft', name: 'Soft spring', k: 20, maxLoad: 300, color: '#B45309' },
+  stiff: { id: 'stiff', name: 'Stiff spring', k: 40, maxLoad: 400, color: '#334E68' },
+};
+const G = 9.78;                 // m/s², Bengaluru
+const SLOT_G = 50, TRAY_COUNT = 8, HANGER_G = 50;
+const MASS_TOL_G = 0.5;         // ± tolerance of each slotted mass
+const ZETA = 0.1;               // damping ratio (air + internal friction)
+const READ_TOL = 0.1;           // cm — one smallest division
+const GAP_CM = 1, EYE_CM = 25;  // pointer-to-scale gap, eye-to-pointer distance
+const PLASTIC = 1.0;            // extra compliance factor beyond the elastic limit
+
+function extensionCm(loadG: number, s: SpringInfo, permSet: number): number {
+  const linear = ((loadG / 1000) * G / s.k) * 100;
+  const over = Math.max(0, loadG - s.maxLoad);
+  return linear + ((over / 1000) * G / s.k) * 100 * PLASTIC + permSet;
+}
+const permanentSet = (maxLoadReached: number, s: SpringInfo): number =>
+  (Math.max(0, maxLoadReached - s.maxLoad) / SLOT_G) * 0.45;
+
+interface Reading { load?: number; unload?: number }
+
+/* ── Bench geometry ───────────────────────────────────────────────────────── */
+
+const W = 760, BENCH_Y = 470, H = 596;
+const SHELF: Rect = { x: 16, y: 500, w: 728, h: 88 };
+const SX = 220, SPRING_TOP = 36;
+const SCX = 290, SC_TOP = 50, PX = 9; // scale: y = SC_TOP + reading(cm)·PX
+const yOf = (cm: number) => SC_TOP + cm * PX;
+const EYE_X = SCX + 92;
+const TRAY_REST: Pt = { x: 470, y: 452 };
+const TRAY_ZONE: Rect = { x: 380, y: 380, w: 200, h: 100 };
+const MG = { x: 510, y: 30, w: 230, h: 300 };
+const isKey = (p: Pt, r: Pt) => p.x === r.x && p.y === r.y;
+
+/* ── SVG parts ────────────────────────────────────────────────────────────── */
+
+function SpringCoil({ y1, color }: { y1: number; color: string }) {
+  const top = SPRING_TOP + 10, bot = y1 - 10, n = 16, step = (bot - top) / n;
+  let d = `M${SX} ${SPRING_TOP} V${top}`;
+  for (let i = 0; i < n; i++) d += ` L${SX + (i % 2 === 0 ? 11 : -11)} ${top + step * (i + 0.5)}`;
+  d += ` L${SX} ${bot} V${y1}`;
+  return <path d={d} fill="none" stroke={color} strokeWidth={2.4} strokeLinejoin="round" />;
 }
 
-const SPRING_TYPES: SpringMaterial[] = [
-  { name: 'Standard Steel Spring (k = 25 N/m)', springConstantK: 25.0, naturalLengthCm: 12.0, color: '#94A3B8' },
-  { name: 'Soft Phosphor Bronze (k = 15 N/m)', springConstantK: 15.0, naturalLengthCm: 14.0, color: '#F59E0B' },
-  { name: 'Stiff Piano Wire Spring (k = 40 N/m)', springConstantK: 40.0, naturalLengthCm: 10.0, color: '#64748B' }
+function SlottedMass({ x, y }: { x: number; y: number }) {
+  return (
+    <g>
+      <rect x={x - 20} y={y - 8} width={40} height={8} rx={2} fill="url(#lk-metal)" stroke="#52606D" strokeWidth={0.8} />
+      <rect x={x - 2} y={y - 8} width={4} height={5} fill="#52606D" />
+    </g>
+  );
+}
+
+function MetreScale() {
+  return (
+    <g aria-hidden>
+      <rect x={SCX} y={SC_TOP - 8} width={44} height={40 * PX + 16} fill="url(#lk-wood)" stroke="#A27B5C" />
+      {Array.from({ length: 401 }).map((_, i) => {
+        const cm = i / 10;
+        if (i % 5 !== 0) return null;
+        const major = i % 10 === 0, five = i % 50 === 0;
+        return (
+          <g key={i}>
+            <line x1={SCX} x2={SCX + (five ? 16 : major ? 10 : 5)} y1={yOf(cm)} y2={yOf(cm)} stroke="#3E2C1C" strokeWidth={major ? 1 : 0.5} />
+            {five && <text x={SCX + 20} y={yOf(cm) + 3.5} fontSize={9} fill="#3E2C1C">{cm}</text>}
+          </g>
+        );
+      })}
+      <text x={SCX + 22} y={SC_TOP - 12} textAnchor="middle" fontSize={9} fill={LAB_COLORS.muted}>cm</text>
+    </g>
+  );
+}
+
+/** Magnified view of the scale as seen from the student's eye (includes parallax). */
+function Magnifier({ apparent, level }: { apparent: number; level: boolean }) {
+  const cx = MG.x + 110, cy = MG.y + MG.h / 2 + 8, ppc = 48, top = MG.y + 36, bottom = MG.y + MG.h - 30;
+  const ticks: number[] = [];
+  for (let t = Math.ceil((apparent - 2.6) * 10); t <= Math.floor((apparent + 2.6) * 10); t++) if (t >= 0 && t <= 400) ticks.push(t);
+  return (
+    <g>
+      <rect x={MG.x} y={MG.y} width={MG.w} height={MG.h} rx={14} fill="#FFFFFF" stroke={LAB_COLORS.line} filter="url(#lk-shadow)" />
+      <text x={MG.x + 14} y={MG.y + 22} fontSize={12} fontWeight={700} fill={LAB_COLORS.navy}>What your eye sees (magnified)</text>
+      <clipPath id="hk-mag"><rect x={cx - 40} y={top} width={110} height={bottom - top} /></clipPath>
+      <rect x={cx - 40} y={top} width={80} height={bottom - top} fill="url(#lk-wood)" stroke="#A27B5C" />
+      <g clipPath="url(#hk-mag)">
+        {ticks.map(t => {
+          const y = cy + (t / 10 - apparent) * ppc, major = t % 10 === 0, half = t % 5 === 0;
+          return (
+            <g key={t}>
+              <line x1={cx - 40} x2={cx - 40 + (major ? 34 : half ? 24 : 14)} y1={y} y2={y} stroke="#3E2C1C" strokeWidth={major ? 1.6 : 0.9} />
+              {major && <text x={cx + 2} y={y + 4} fontSize={13} fontWeight={700} fill="#3E2C1C">{t / 10}</text>}
+            </g>
+          );
+        })}
+      </g>
+      <path d={`M${cx - 58} ${cy - 5} L${cx - 41} ${cy} L${cx - 58} ${cy + 5} Z`} fill={LAB_COLORS.red} />
+      <line x1={MG.x + 10} x2={cx - 56} y1={cy} y2={cy} stroke={LAB_COLORS.red} strokeWidth={2} />
+      <text x={MG.x + 14} y={MG.y + MG.h - 22} fontSize={10.5} fontWeight={700} fill={level ? LAB_COLORS.emerald : '#B45309'}>
+        {level ? '✓ Eye level with pointer — no parallax' : '⚠ Eye not level — parallax error!'}
+      </text>
+      <text x={MG.x + 14} y={MG.y + MG.h - 8} fontSize={10} fill={LAB_COLORS.muted}>Smallest division = 1 mm (0.1 cm)</text>
+    </g>
+  );
+}
+
+function FxGraph({ pts, k }: { pts: Pt[]; k: number | null }) {
+  const gw = 340, gh = 220, ox = 48, oy = 190, xMax = Math.max(0.05, ...pts.map(p => p.x)) * 1.15, yMax = Math.max(0.5, ...pts.map(p => p.y)) * 1.15;
+  const px = (x: number) => ox + (x / xMax) * (gw - ox - 12), py = (y: number) => oy - (y / yMax) * (oy - 14);
+  return (
+    <svg viewBox={`0 0 ${gw} ${gh}`} className="w-full h-auto" role="img" aria-label="Graph of load F against extension x">
+      <line x1={ox} y1={oy} x2={gw - 8} y2={oy} stroke={LAB_COLORS.navy} />
+      <line x1={ox} y1={oy} x2={ox} y2={8} stroke={LAB_COLORS.navy} />
+      {[0.25, 0.5, 0.75, 1].map(f => (
+        <g key={f}>
+          <line x1={ox} x2={gw - 8} y1={py(yMax * f)} y2={py(yMax * f)} stroke={LAB_COLORS.line} />
+          <text x={ox - 4} y={py(yMax * f) + 3} fontSize={8} textAnchor="end" fill={LAB_COLORS.muted}>{(yMax * f).toFixed(2)}</text>
+          <text x={px(xMax * f)} y={oy + 12} fontSize={8} textAnchor="middle" fill={LAB_COLORS.muted}>{(xMax * f * 100).toFixed(1)}</text>
+        </g>
+      ))}
+      <text x={(gw + ox) / 2} y={gh - 4} fontSize={10} textAnchor="middle" fill={LAB_COLORS.navy}>Extension x (cm)</text>
+      <text x={10} y={oy / 2} fontSize={10} textAnchor="middle" fill={LAB_COLORS.navy} transform={`rotate(-90 10 ${oy / 2})`}>Load F (N)</text>
+      {k !== null && <line x1={px(0)} y1={py(0)} x2={px(xMax)} y2={py(k * xMax)} stroke={LAB_COLORS.blue} strokeWidth={1.5} strokeDasharray="5 3" />}
+      {pts.map((p, i) => <circle key={i} cx={px(p.x)} cy={py(p.y)} r={3.5} fill={LAB_COLORS.emerald} />)}
+    </svg>
+  );
+}
+
+/* ── Apparatus shelf ──────────────────────────────────────────────────────── */
+
+const ITEMS: ShelfItem[] = [
+  { id: 'stand', name: 'Rigid stand', slot: { x: 84, y: 12, w: 168, h: BENCH_Y - 10 },
+    icon: <g><rect x={-26} y={20} width={52} height={7} rx={2} fill="#9AA5B1" /><rect x={-20} y={-26} width={5} height={46} fill="#9AA5B1" /><rect x={-20} y={-26} width={40} height={5} fill="#9AA5B1" /></g>,
+    hint: 'The rigid stand goes on the table at the left; its arm holds the spring.' },
+  { id: 'spring', name: 'Helical spring', requires: ['stand'], slot: { x: SX - 26, y: SPRING_TOP - 6, w: 52, h: 120 },
+    icon: <path d="M0 -26 V-20 L9 -16 L-9 -10 L9 -4 L-9 2 L9 8 L-9 14 L0 18 V24" fill="none" stroke="#64748B" strokeWidth={2.2} />,
+    hint: 'Hook the spring onto the end of the stand arm so it hangs vertically.' },
+  { id: 'scale', name: 'Metre scale', requires: ['stand'], slot: { x: SCX - 8, y: SC_TOP - 16, w: 60, h: 40 * PX + 32 },
+    icon: <g><rect x={-7} y={-28} width={14} height={56} fill="#E9D8C4" stroke="#A27B5C" />{[0, 1, 2, 3, 4, 5].map(i => <line key={i} x1={-7} x2={0} y1={-24 + i * 10} y2={-24 + i * 10} stroke="#3E2C1C" />)}</g>,
+    hint: 'Clamp the metre scale vertically just behind the spring, zero at the top.' },
+  { id: 'hanger', name: 'Hanger + pointer', requires: ['spring'], slot: { x: SX - 40, y: 130, w: 120, h: 110 },
+    icon: <g><line x1={0} y1={-24} x2={0} y2={14} stroke="#52606D" strokeWidth={2.5} /><rect x={-18} y={14} width={36} height={5} rx={2} fill="#52606D" /><line x1={0} y1={-18} x2={26} y2={-18} stroke={LAB_COLORS.red} strokeWidth={1.6} /></g>,
+    hint: 'Hang the hanger (with its pointer) from the bottom hook of the spring.' },
+  { id: 'masses', name: '50 g slotted masses', slot: { x: TRAY_ZONE.x, y: BENCH_Y - 80, w: TRAY_ZONE.w, h: 80 },
+    icon: <g>{[0, 1, 2, 3].map(i => <rect key={i} x={-20} y={14 - i * 9} width={40} height={8} rx={2} fill="#9AA5B1" stroke="#52606D" strokeWidth={0.8} />)}</g>,
+    hint: 'Keep the box of slotted masses on the table near the hanger.' },
 ];
+const ITEM_IDS = ITEMS.map(i => i.id);
 
-interface HookeObservation {
-  srNo: number;
-  massGrams: number; // g
-  loadNewtons: number; // F = mg (N)
-  scaleReadingCm: number; // cm
-  extensionCm: number; // delta x (cm)
-  calculatedK: number; // N/m
-  timeFor20OscSec?: number; // sec
-  timePeriodT?: number; // sec
-}
+/* ── Main component ───────────────────────────────────────────────────────── */
 
-export const HookesLawLab: React.FC = () => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const graphCanvasRef = useRef<HTMLCanvasElement | null>(null);
+const STEPS = ['Set up apparatus', 'Note zero reading', 'Load masses one by one', 'Read pointer at eye level', 'Unload & re-read', 'Plot F vs x → k'];
 
-  // States
-  const [selectedSpringIdx, setSelectedSpringIdx] = useState<number>(0);
-  const [massGrams, setMassGrams] = useState<number>(150); // 50g to 500g (in steps of 50g)
-  const [isOscillating, setIsOscillating] = useState<boolean>(false);
-  const [oscAmplitude, setOscAmplitude] = useState<number>(0); // cm
-  
-  // Stopwatch for counting oscillations
-  const [stopwatchRunning, setStopwatchRunning] = useState<boolean>(false);
-  const [stopwatchTime, setStopwatchTime] = useState<number>(0); // in seconds
-  const [oscCount, setOscCount] = useState<number>(0);
+const newSession = () => ({
+  r0: Math.round((8 + Math.random() * 3) * 10) / 10,
+  seed: Math.floor(Math.random() * 1e9),
+});
 
-  const [observationTable, setObservationTable] = useState<HookeObservation[]>([]);
+const HookesLawLab: React.FC = () => {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const toSvg = useSvgPoint(svgRef);
+  const kit = useAssembly(ITEM_IDS);
+  const ready = kit.done;
+  const [springId, setSpringId] = useState<SpringId>('steel');
+  const [session, setSession] = useState(newSession);
+  const [n, setN] = useState(0);
+  const [maxN, setMaxN] = useState(0);
+  const [dir, setDir] = useState<Dir>('loading');
+  const [readings, setReadings] = useState<Record<number, Reading>>({});
+  const [motion, setMotion] = useState({ pos: 0, vel: 0 });
+  const [eyeY, setEyeY] = useState(SC_TOP + 30);
+  const [entry, setEntry] = useState('');
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [hover, setHover] = useState<'hanger' | 'tray' | null>(null);
+  const eyeDrag = useRef(false);
 
-  const animFrameRef = useRef<number>(0);
-  const timeRef = useRef<number>(0);
-  const lastTimeRef = useRef<number>(0);
-  const stopwatchIntervalRef = useRef<number | null>(null);
+  const spring = SPRINGS[springId];
+  /** Actual mass of each slotted mass, g (nominal 50 g ± 0.5 g). */
+  const masses = useMemo(() => {
+    const rnd = seeded(session.seed);
+    return Array.from({ length: TRAY_COUNT }, () => SLOT_G + (rnd() * 2 - 1) * MASS_TOL_G);
+  }, [session.seed]);
+  const loadOf = (count: number) => masses.slice(0, count).reduce((a, b) => a + b, 0);
+  const permSet = permanentSet(loadOf(maxN), spring);
+  const eq = extensionCm(loadOf(n), spring, permSet);
+  const omega = Math.sqrt(spring.k / ((HANGER_G + loadOf(n)) / 1000));
+  const settled = Math.abs(motion.pos - eq) < 0.02 && Math.abs(motion.vel) < 0.3;
+  const reading = session.r0 + motion.pos;
+  const pointerY = yOf(reading);
+  const eyeOffsetCm = (pointerY - eyeY) / PX;
+  const apparent = reading + (eyeOffsetCm * GAP_CM) / EYE_CM;
+  const level = Math.abs(eyeOffsetCm) < 1;
+  const overLimit = n * SLOT_G > spring.maxLoad;
+  const cur = readings[n] ?? {};
+  const slot: keyof Reading = dir === 'loading' ? 'load' : 'unload';
+  const recordedHere = cur[slot] !== undefined;
 
-  const g = 9.8; // m/s^2
-  const activeSpring = SPRING_TYPES[selectedSpringIdx];
-  const k = activeSpring.springConstantK; // N/m
-  const loadN = (massGrams / 1000) * g; // F = mg (N)
+  /* True spring–mass motion (cm units), semi-implicit Euler in sub-steps. */
+  useAnimationFrame(dt => setMotion(m => {
+    const steps = Math.max(1, Math.ceil(dt / 0.002)), h = dt / steps;
+    let { pos, vel } = m;
+    for (let i = 0; i < steps; i++) {
+      vel += (-omega * omega * (pos - eq) - 2 * ZETA * omega * vel) * h;
+      pos += vel * h;
+    }
+    return Math.abs(pos - eq) < 0.002 && Math.abs(vel) < 0.02 ? { pos: eq, vel: 0 } : { pos, vel };
+  }), ready && !(motion.pos === eq && motion.vel === 0));
 
-  // Static extension: delta_x = F / k (in meters)
-  const staticExtensionM = loadN / k;
-  const staticExtensionCm = staticExtensionM * 100; // in cm
-  const equilibriumPositionCm = activeSpring.naturalLengthCm + staticExtensionCm;
-
-  // Theoretical Time Period T = 2 * pi * sqrt(M / k)
-  const theoreticalPeriodT = 2 * Math.PI * Math.sqrt((massGrams / 1000) / k);
-
-  // Pluck / Displace Spring
-  const handlePluckSpring = () => {
-    setIsOscillating(true);
-    setOscAmplitude(3.5); // 3.5 cm initial displacement
+  const reset = (id: SpringId = springId) => {
+    setSpringId(id); setSession(newSession());
+    setN(0); setMaxN(0); setDir('loading'); setReadings({}); setMotion({ pos: 0, vel: 0 });
+    setEntry(''); setFeedback(null);
   };
 
-  // Stopwatch controls
-  const handleToggleStopwatch = () => {
-    if (stopwatchRunning) {
-      setStopwatchRunning(false);
-      if (stopwatchIntervalRef.current) clearInterval(stopwatchIntervalRef.current);
-    } else {
-      setStopwatchRunning(true);
+  const canAdd = ready && dir === 'loading' && settled && recordedHere && n < TRAY_COUNT;
+  const canRemove = ready && dir === 'unloading' && settled && recordedHere && n > 0;
+
+  const addMass = () => {
+    if (!canAdd) {
+      if (ready && !recordedHere) setFeedback('Record the pointer reading for the present load before adding another mass.');
+      else if (ready && !settled) setFeedback('Let the hanger come to rest first.');
+      return;
     }
+    const next = n + 1;
+    setN(next); setMaxN(m => Math.max(m, next));
+    setFeedback(next * SLOT_G > spring.maxLoad ? 'Warning: elastic limit exceeded! The spring may not return to its original length.' : null);
+  };
+  const removeMass = () => {
+    if (!canRemove) return;
+    setN(v => v - 1);
+    setFeedback(null);
   };
 
-  const handleResetStopwatch = () => {
-    setStopwatchRunning(false);
-    setStopwatchTime(0);
-    setOscCount(0);
-    if (stopwatchIntervalRef.current) clearInterval(stopwatchIntervalRef.current);
+  const record = () => {
+    const v = Number(entry);
+    if (entry.trim() === '' || Number.isNaN(v)) { setFeedback('Type the pointer reading in cm, e.g. 12.4'); return; }
+    if (!settled) { setFeedback('Wait until the hanger stops oscillating before reading.'); return; }
+    const truth = session.r0 + eq;
+    if (Math.abs(v - truth) > READ_TOL + 1e-9) {
+      setFeedback(!level && Math.abs(v - apparent) <= READ_TOL + 1e-9
+        ? `Parallax error: your eye is ${Math.abs(eyeOffsetCm).toFixed(0)} cm ${eyeOffsetCm > 0 ? 'above' : 'below'} the pointer. Drag the eye marker level with the pointer and read again.`
+        : 'Not quite. Count the big (cm) marks, then the small (mm) marks below them, with your eye level with the pointer.');
+      return;
+    }
+    const value = Math.round(v * 10) / 10;
+    setReadings(r => ({ ...r, [n]: { ...r[n], [slot]: value } }));
+    setEntry('');
+    setFeedback(`Recorded ${value.toFixed(1)} cm for ${n * SLOT_G} g (${dir}).`);
   };
 
-  useEffect(() => {
-    if (stopwatchRunning) {
-      const start = Date.now() - stopwatchTime * 1000;
-      stopwatchIntervalRef.current = window.setInterval(() => {
-        const elapsed = (Date.now() - start) / 1000;
-        setStopwatchTime(elapsed);
-        // Estimate oscillation count
-        if (theoreticalPeriodT > 0) {
-          setOscCount(Math.floor(elapsed / theoreticalPeriodT));
-        }
-      }, 50);
-    }
-    return () => {
-      if (stopwatchIntervalRef.current) clearInterval(stopwatchIntervalRef.current);
-    };
-  }, [stopwatchRunning, theoreticalPeriodT]);
+  /* Eye marker: drag vertically to bring your line of sight level with the pointer. */
+  const moveEye = (y: number) => setEyeY(Math.max(SC_TOP - 4, Math.min(BENCH_Y - 30, y)));
 
-  // Record observation
-  const addObservation = () => {
-    const calculatedKVal = staticExtensionCm > 0
-      ? parseFloat(((loadN / staticExtensionCm) * 100).toFixed(2))
-      : 0;
-
-    const newRecord: HookeObservation = {
-      srNo: observationTable.length + 1,
-      massGrams,
-      loadNewtons: parseFloat(loadN.toFixed(3)),
-      scaleReadingCm: parseFloat(equilibriumPositionCm.toFixed(2)),
-      extensionCm: parseFloat(staticExtensionCm.toFixed(2)),
-      calculatedK: calculatedKVal,
-      timeFor20OscSec: stopwatchTime > 0 ? parseFloat(stopwatchTime.toFixed(2)) : undefined,
-      timePeriodT: stopwatchTime > 0 && oscCount > 0 ? parseFloat((stopwatchTime / oscCount).toFixed(3)) : undefined
-    };
-
-    setObservationTable([...observationTable, newRecord]);
+  /* Derived table + result from the student's own readings */
+  const loads = Array.from({ length: maxN + 1 }, (_, i) => i).filter(i => readings[i]);
+  const meanOf = (r: Reading): number | null => {
+    const vals = [r.load, r.unload].filter((v): v is number => v !== undefined);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
   };
+  const zeroMean = readings[0] ? meanOf(readings[0]) : null;
+  const rows = loads.map((i, idx) => {
+    const r = readings[i], m = meanOf(r);
+    const x = m !== null && zeroMean !== null ? m - zeroMean : null;
+    return [idx + 1, i * SLOT_G, r.load?.toFixed(1) ?? '—', r.unload?.toFixed(1) ?? '—', m?.toFixed(2) ?? '—',
+      x === null ? '—' : x.toFixed(2), ((i * SLOT_G) / 1000 * G).toFixed(3)];
+  });
+  const complete = loads.filter(i => readings[i].load !== undefined && readings[i].unload !== undefined);
+  const pts: Pt[] = zeroMean === null ? [] : complete.map(i => ({ x: ((meanOf(readings[i]) ?? 0) - zeroMean) / 100, y: (i * SLOT_G) / 1000 * G }));
+  const fitK = (() => {
+    const p = pts.filter(q => q.y <= (spring.maxLoad / 1000) * G + 1e-9);
+    if (p.length < 3) return null;
+    const mx = p.reduce((a, q) => a + q.x, 0) / p.length, my = p.reduce((a, q) => a + q.y, 0) / p.length;
+    const sxx = p.reduce((a, q) => a + (q.x - mx) ** 2, 0);
+    return sxx > 0 ? p.reduce((a, q) => a + (q.x - mx) * (q.y - my), 0) / sxx : null;
+  })();
+  const zeroShift = readings[0]?.load !== undefined && readings[0]?.unload !== undefined ? readings[0].unload - readings[0].load : 0;
+  const done = dir === 'unloading' && n === 0 && readings[0]?.unload !== undefined;
 
-  // Render Spring Simulation Canvas
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  const step = !ready ? 0 : done ? 6 : dir === 'unloading' ? 4 : readings[0]?.load === undefined ? 1 : recordedHere ? 2 : 3;
 
-    let animId: number;
+  const hint = !ready
+    ? `Set up the apparatus: drag each item from the shelf onto its glowing outline (${kit.count}/${kit.total} placed).`
+    : !settled
+      ? 'The hanger is oscillating. Wait for it to come to rest before reading the pointer.'
+      : !recordedHere
+        ? !level
+          ? 'Drag the eye marker (right of the scale) until your line of sight is level with the pointer, then read it.'
+          : `Read the pointer on the magnified scale (to 0.1 cm), type it and press “Record reading” (${dir}, ${n * SLOT_G} g).`
+        : dir === 'loading'
+          ? n >= TRAY_COUNT
+            ? 'All masses are on the hanger. Press “Begin unloading”.'
+            : n >= 4
+              ? 'Drag another 50 g mass onto the hanger, or press “Begin unloading” to take readings while removing masses.'
+              : 'Drag one 50 g slotted mass from the box onto the hanger (or focus it and press Enter).'
+          : n > 0
+            ? 'Lift the top mass off the hanger and drop it back in the box, then read the pointer again.'
+            : 'All readings done. Study the F–x graph and the spring constant below.';
 
-    const render = (timestamp: number) => {
-      if (!lastTimeRef.current) lastTimeRef.current = timestamp;
-      const dt = (timestamp - lastTimeRef.current) / 1000;
-      lastTimeRef.current = timestamp;
-
-      timeRef.current += dt;
-      const t = timeRef.current;
-
-      const width = canvas.width;
-      const height = canvas.height;
-
-      // Background
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, width, height);
-
-      // Dot grid
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.035)';
-      const dotSpacing = 24;
-      for (let x = 0; x < width; x += dotSpacing) {
-        for (let y = 0; y < height; y += dotSpacing) {
-          ctx.beginPath();
-          ctx.arc(x, y, 1, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-
-      const benchGrad = ctx.createLinearGradient(0, 0, 0, height);
-      benchGrad.addColorStop(0, 'rgba(248, 250, 252, 0.6)');
-      benchGrad.addColorStop(1, 'rgba(241, 245, 249, 0.9)');
-      ctx.fillStyle = benchGrad;
-      ctx.fillRect(0, 0, width, height);
-
-      // Instantaneous oscillation displacement: y_osc = Amp * exp(-gamma * t) * cos(omega * t)
-      let currentDynExtensionCm = staticExtensionCm;
-      if (isOscillating && oscAmplitude > 0.05) {
-        const omega = Math.sqrt(k / (massGrams / 1000));
-        const gamma = 0.35; // damping coefficient
-        const dynDisp = oscAmplitude * Math.cos(omega * t);
-        currentDynExtensionCm = staticExtensionCm + dynDisp;
-
-        // Damping decay
-        setOscAmplitude(prev => Math.max(0, prev - dt * 0.45));
-        if (oscAmplitude <= 0.06) {
-          setIsOscillating(false);
-        }
-      }
-
-      // 1. Retort Stand & Clamp
-      const standBaseX = 140;
-      const standBaseY = height - 25;
-      const standTopY = 40;
-
-      // Cast iron heavy base
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.2)';
-      ctx.shadowBlur = 10;
-      ctx.shadowOffsetY = 4;
-      ctx.fillStyle = '#334155';
-      ctx.beginPath();
-      ctx.roundRect(standBaseX - 70, standBaseY, 140, 18, 4);
-      ctx.fill();
-      ctx.restore();
-
-      // Vertical Chrome Rod
-      ctx.strokeStyle = '#94A3B8';
-      ctx.lineWidth = 9;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(standBaseX - 35, standBaseY);
-      ctx.lineTo(standBaseX - 35, standTopY);
-      ctx.stroke();
-
-      // Top Clamp with Extension Arm & Hook
-      const clampX = standBaseX - 35;
-      const clampY = standTopY + 15;
-      const hookX = standBaseX + 80;
-      const hookY = clampY + 8;
-
-      ctx.fillStyle = '#1E293B';
-      ctx.beginPath();
-      ctx.roundRect(clampX - 10, clampY - 10, 20, 20, 3);
-      ctx.fill();
-
-      // Horizontal Extension Arm
-      ctx.strokeStyle = '#64748B';
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.moveTo(clampX, clampY);
-      ctx.lineTo(hookX, clampY);
-      ctx.stroke();
-
-      // Suspension Ring / Hook
-      ctx.strokeStyle = '#475569';
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.arc(hookX, hookY, 5, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // 2. Vertical Mirror Scale (0 to 50 cm)
-      const scaleX = hookX + 55;
-      const scaleTopY = hookY + 10;
-      const scaleHeight = 220;
-      const pxPerCm = scaleHeight / 40; // 40 cm scale
-
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.15)';
-      ctx.shadowBlur = 8;
-      ctx.shadowOffsetY = 4;
-      // Mirror backing strip in the center (glass reflection)
-      ctx.fillStyle = '#FEF3C7'; // pale wooden / brass frame
-      ctx.fillRect(scaleX - 18, scaleTopY, 36, scaleHeight);
-      ctx.strokeStyle = '#D97706';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(scaleX - 18, scaleTopY, 36, scaleHeight);
-
-      // Central mirror strip
-      ctx.fillStyle = '#E2E8F0';
-      ctx.fillRect(scaleX - 4, scaleTopY + 5, 8, scaleHeight - 10);
-      ctx.restore();
-
-      // Scale Graduations (0 to 40 cm)
-      ctx.fillStyle = '#0F172A';
-      ctx.font = '7px monospace';
-      ctx.textAlign = 'right';
-
-      for (let cm = 0; cm <= 40; cm += 2) {
-        const yPos = scaleTopY + cm * pxPerCm;
-        const isTen = cm % 10 === 0;
-        const isFive = cm % 5 === 0;
-        const markW = isTen ? 12 : isFive ? 8 : 4;
-
-        ctx.strokeStyle = '#0F172A';
-        ctx.lineWidth = isTen ? 1.2 : 0.6;
-        ctx.beginPath();
-        ctx.moveTo(scaleX - 18, yPos);
-        ctx.lineTo(scaleX - 18 + markW, yPos);
-        ctx.stroke();
-
-        if (isTen) {
-          ctx.fillText(`${cm}`, scaleX - 20, yPos + 3);
-        }
-      }
-
-      // 3. Helical Spring with 3D Shading
-      const springTopY = hookY + 5;
-      const currentSpringLenPx = (activeSpring.naturalLengthCm + currentDynExtensionCm) * pxPerCm;
-      const springBottomY = springTopY + currentSpringLenPx;
-      const numCoils = 14;
-      const coilRadius = 14;
-
-      ctx.save();
-      ctx.strokeStyle = activeSpring.color;
-      ctx.lineWidth = 3.2;
-      ctx.shadowColor = 'rgba(0,0,0,0.2)';
-      ctx.shadowBlur = 4;
-
-      // Draw realistic coiled helix
-      ctx.beginPath();
-      ctx.moveTo(hookX, springTopY);
-
-      const coilStepY = (springBottomY - springTopY) / numCoils;
-      for (let c = 0; c < numCoils; c++) {
-        const cy = springTopY + c * coilStepY;
-        // Left loop
-        ctx.bezierCurveTo(
-          hookX - coilRadius, cy + coilStepY * 0.25,
-          hookX - coilRadius, cy + coilStepY * 0.75,
-          hookX, cy + coilStepY
-        );
-        // Right loop
-        ctx.bezierCurveTo(
-          hookX + coilRadius, cy + coilStepY * 1.25,
-          hookX + coilRadius, cy + coilStepY * 1.75,
-          hookX, cy + coilStepY * 2
-        );
-        c++;
-      }
-      ctx.stroke();
-      ctx.restore();
-
-      // 4. Horizontal Anti-Parallax Pointer attached to bottom hook
-      const pointerY = springBottomY;
-
-      ctx.strokeStyle = '#DC2626'; // Red pointer
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(hookX, pointerY);
-      ctx.lineTo(scaleX - 4, pointerY); // points right to mirror scale
-      ctx.stroke();
-
-      // Pointer tip triangle
-      ctx.fillStyle = '#DC2626';
-      ctx.beginPath();
-      ctx.moveTo(scaleX - 4, pointerY);
-      ctx.lineTo(scaleX - 10, pointerY - 3);
-      ctx.lineTo(scaleX - 10, pointerY + 3);
-      ctx.closePath();
-      ctx.fill();
-
-      // Reading badge along scale
-      const currentPointerReadingCm = activeSpring.naturalLengthCm + currentDynExtensionCm;
-      ctx.fillStyle = '#0EA5E9';
-      ctx.beginPath();
-      ctx.roundRect(scaleX + 22, pointerY - 9, 65, 18, 4);
-      ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 9px monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(`${currentPointerReadingCm.toFixed(2)} cm`, scaleX + 54, pointerY + 3);
-
-      // 5. Slotted Weights & Weight Hanger (hanging from spring bottom)
-      const hangerTopY = pointerY + 8;
-      const numDisks = Math.round(massGrams / 50); // 50g per disc
-
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.2)';
-      ctx.shadowBlur = 8;
-      ctx.shadowOffsetY = 4;
-
-      // Chrome Hanger Rod
-      const hangerBaseY = hangerTopY + 16 + numDisks * 8;
-      ctx.strokeStyle = '#94A3B8';
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.moveTo(hookX, pointerY);
-      ctx.lineTo(hookX, hangerBaseY + 6);
-      ctx.stroke();
-
-      // Bottom support disc
-      ctx.fillStyle = '#475569';
-      ctx.fillRect(hookX - 14, hangerBaseY, 28, 5);
-
-      // Slotted weight discs (metallic brass/chrome)
-      for (let d = 0; d < numDisks; d++) {
-        const diskY = hangerTopY + 10 + d * 8;
-        const diskGrad = ctx.createLinearGradient(hookX - 18, diskY, hookX + 18, diskY);
-        diskGrad.addColorStop(0, '#CBD5E1');
-        diskGrad.addColorStop(0.3, '#F8FAFC');
-        diskGrad.addColorStop(0.7, '#94A3B8');
-        diskGrad.addColorStop(1, '#475569');
-
-        ctx.fillStyle = diskGrad;
-        ctx.beginPath();
-        ctx.roundRect(hookX - 18, diskY, 36, 7, 2);
-        ctx.fill();
-        ctx.strokeStyle = '#334155';
-        ctx.lineWidth = 0.6;
-        ctx.stroke();
-
-        // Slot cutout
-        ctx.fillStyle = '#1E293B';
-        ctx.fillRect(hookX - 2, diskY + 1, 4, 5);
-      }
-      ctx.restore();
-
-      // Mass & Load Label
-      ctx.fillStyle = '#0F172A';
-      ctx.font = 'bold 11px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(`${massGrams} g`, hookX, hangerBaseY + 20);
-      ctx.font = '9px system-ui, sans-serif';
-      ctx.fillStyle = '#64748B';
-      ctx.fillText(`F = ${loadN.toFixed(2)} N`, hookX, hangerBaseY + 32);
-
-      // 6. Canvas Header Status Banner
-      const bannerW = 340;
-      const bannerH = 34;
-      const bannerX = width / 2 - bannerW / 2 + 120;
-      const bannerY = 16;
-
-      ctx.save();
-      let bBg = 'rgba(241, 245, 249, 0.95)';
-      let bBorder = '#CBD5E1';
-      let bTitle = `Extension Δx = ${staticExtensionCm.toFixed(2)} cm | Load F = ${loadN.toFixed(2)} N`;
-      let bSub = `Spring Constant k = (F / Δx) = ${k.toFixed(1)} N/m`;
-
-      if (isOscillating) {
-        bBg = 'rgba(236, 253, 245, 0.95)';
-        bBorder = '#10B981';
-        bTitle = `⚡ Oscillating: T = ${theoreticalPeriodT.toFixed(3)} s (f = ${(1/theoreticalPeriodT).toFixed(2)} Hz)`;
-        bSub = `Use stopwatch below to count 20 oscillations`;
-      }
-
-      ctx.fillStyle = bBg;
-      ctx.beginPath();
-      ctx.roundRect(bannerX, bannerY, bannerW, bannerH, 6);
-      ctx.fill();
-      ctx.strokeStyle = bBorder;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      ctx.fillStyle = isOscillating ? '#065F46' : '#0F172A';
-      ctx.font = 'bold 11px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(bTitle, bannerX + bannerW / 2, bannerY + 14);
-
-      ctx.fillStyle = isOscillating ? '#059669' : '#64748B';
-      ctx.font = '10px system-ui, sans-serif';
-      ctx.fillText(bSub, bannerX + bannerW / 2, bannerY + 28);
-      ctx.restore();
-
-      animId = requestAnimationFrame(render);
-    };
-
-    animId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animId);
-  }, [
-    massGrams,
-    selectedSpringIdx,
-    isOscillating,
-    oscAmplitude,
-    staticExtensionCm,
-    loadN,
-    k,
-    activeSpring,
-    theoreticalPeriodT
-  ]);
-
-  // Render F vs delta x Graph Canvas
-  useEffect(() => {
-    const canvas = graphCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const width = canvas.width;
-    const height = canvas.height;
-
-    // Clear
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, width, height);
-
-    const ox = 45;
-    const oy = height - 35;
-    const gw = width - 60;
-    const gh = height - 55;
-
-    // Grid lines
-    ctx.strokeStyle = '#F1F5F9';
-    ctx.lineWidth = 1;
-    for (let x = ox; x <= ox + gw; x += gw / 5) {
-      ctx.beginPath();
-      ctx.moveTo(x, oy - gh);
-      ctx.lineTo(x, oy);
-      ctx.stroke();
-    }
-    for (let y = oy; y >= oy - gh; y -= gh / 5) {
-      ctx.beginPath();
-      ctx.moveTo(ox, y);
-      ctx.lineTo(ox + gw, y);
-      ctx.stroke();
-    }
-
-    // Axes
-    ctx.strokeStyle = '#64748B';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(ox, oy);
-    ctx.lineTo(ox + gw + 10, oy);
-    ctx.moveTo(ox, oy);
-    ctx.lineTo(ox, oy - gh - 10);
-    ctx.stroke();
-
-    // Axis Labels
-    ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 9px system-ui';
-    ctx.textAlign = 'right';
-    ctx.fillText('Extension Δx (cm) →', ox + gw, oy + 24);
-    ctx.textAlign = 'left';
-    ctx.fillText('↑ Load F (N)', ox - 10, 16);
-
-    // Max ranges: Extension 25 cm, Load 5 N
-    const maxExtCm = 25;
-    const maxLoadN = 5.0;
-
-    // Plot Theoretical Linear Fit Line F = k * delta_x
-    ctx.strokeStyle = '#0EA5E9';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(ox, oy);
-
-    const endExtCm = maxExtCm;
-    const endLoadN = (k * (endExtCm / 100));
-    const endPx = ox + (endExtCm / maxExtCm) * gw;
-    const endPy = oy - (endLoadN / maxLoadN) * gh;
-    ctx.lineTo(endPx, endPy);
-    ctx.stroke();
-
-    // Plot observation points if recorded
-    observationTable.forEach(obs => {
-      const px = ox + (obs.extensionCm / maxExtCm) * gw;
-      const py = oy - (obs.loadNewtons / maxLoadN) * gh;
-
-      ctx.fillStyle = '#10B981';
-      ctx.beginPath();
-      ctx.arc(px, py, 4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#065F46';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-    });
-
-    // Current Operating Point
-    const curPx = ox + (staticExtensionCm / maxExtCm) * gw;
-    const curPy = oy - (loadN / maxLoadN) * gh;
-
-    ctx.fillStyle = '#EF4444';
-    ctx.beginPath();
-    ctx.arc(curPx, curPy, 5.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#FFFFFF';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    // Point badge
-    ctx.fillStyle = '#0F172A';
-    ctx.beginPath();
-    ctx.roundRect(curPx + 8, curPy - 18, 90, 18, 3);
-    ctx.fill();
-    ctx.fillStyle = '#38BDF8';
-    ctx.font = 'bold 8px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(`(${staticExtensionCm.toFixed(1)}cm, ${loadN.toFixed(2)}N)`, curPx + 53, curPy - 6);
-  }, [k, staticExtensionCm, loadN, observationTable]);
+  const hangerPlaced = kit.placed.hanger;
+  const springEnd = hangerPlaced ? pointerY : yOf(session.r0) - 8;
 
   return (
-    <div className="flex flex-col gap-6 w-full max-w-6xl mx-auto p-4 select-none">
-      {/* Simulation Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-sky-500" />
-            Hooke&apos;s Law & Helical Spring Constant
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Determine the spring constant <span className="font-semibold text-slate-700">k = F / Δx</span> using static load extension and oscillation time period <span className="font-semibold text-slate-700">T = 2π√(M/k)</span>.
-          </p>
-        </div>
+    <LabShell
+      title="Hooke's Law — Spring Constant"
+      subtitle="Set up the spring, load it in 50 g steps reading the pointer at eye level, then unload. The slope of F vs x gives k."
+      accent={LAB_COLORS.blue}
+      steps={STEPS}
+      currentStep={step}
+      hint={hint}
+      onReset={() => { reset(); kit.reset(); setEyeY(SC_TOP + 30); }}
+      bench={
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${ready ? BENCH_Y + 30 : H}`} className="w-full h-auto select-none" role="img" aria-label="Spring hanging beside a vertical metre scale with a box of slotted masses">
+          <LabDefs />
+          <LabWall width={W} height={H} />
+          <LabTable y={BENCH_Y} width={W} height={H - BENCH_Y} />
 
-        {/* Stopwatch Card in Header */}
-        <div className="flex items-center gap-3 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-xl">
-          <Timer className="w-4 h-4 text-sky-600" />
-          <div className="font-mono text-xs font-bold text-slate-800">
-            {stopwatchTime.toFixed(2)} s ({oscCount} osc)
-          </div>
-          <button
-            onClick={handleToggleStopwatch}
-            className={`px-2.5 py-1 rounded-lg text-xs font-bold transition ${
-              stopwatchRunning ? 'bg-amber-500 text-white' : 'bg-sky-500 text-white hover:bg-sky-600'
-            }`}
-          >
-            {stopwatchRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-          </button>
-          <button
-            onClick={handleResetStopwatch}
-            className="p-1 rounded-lg text-slate-500 hover:bg-slate-200 text-xs transition"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {/* Main Dual Stage: Spring Visualizer & Dynamic Load-Extension Graph */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Left: Interactive Spring Retort Stand (7 cols) */}
-        <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-md overflow-hidden flex flex-col">
-          <canvas
-            ref={canvasRef}
-            width={580}
-            height={310}
-            className="w-full h-auto"
-          />
-
-          {/* Action Bar */}
-          <div className="p-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
-            <span className="text-xs text-slate-600 flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block animate-pulse"></span>
-              Pluck spring to initiate harmonic oscillation
-            </span>
-
-            <button
-              onClick={handlePluckSpring}
-              className="px-4 py-2 rounded-xl text-xs font-bold bg-sky-500 hover:bg-sky-600 text-white active:scale-95 shadow-sm transition"
-            >
-              Pluck / Displace Spring
-            </button>
-          </div>
-        </div>
-
-        {/* Right: Dynamic Load vs Extension Graph (5 cols) */}
-        <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-md overflow-hidden flex flex-col">
-          <div className="p-3 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700 flex items-center justify-between">
-            <span className="flex items-center gap-2">
-              <Activity className="w-4 h-4 text-indigo-500" />
-              Load (F) vs Extension (Δx) Curve
-            </span>
-            <span className="text-[10px] font-mono text-emerald-600 font-semibold">
-              Slope k = {k} N/m
-            </span>
-          </div>
-
-          <canvas
-            ref={graphCanvasRef}
-            width={420}
-            height={280}
-            className="w-full h-auto"
-          />
-        </div>
-      </div>
-
-      {/* Parameter Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        {/* Card 1: Hanging Mass Slider */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-1">
-              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                Hanging Mass (M)
-              </label>
-              <span className="text-sm font-bold font-mono text-sky-600">{massGrams} g</span>
-            </div>
-
-            <input
-              type="range"
-              min="50"
-              max="500"
-              step="50"
-              value={massGrams}
-              onChange={e => setMassGrams(parseInt(e.target.value))}
-              className="w-full accent-sky-500 cursor-pointer"
-            />
-            <div className="flex justify-between text-[10px] text-slate-400 mt-1">
-              <span>50g</span>
-              <span>250g</span>
-              <span>500g</span>
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Load Force (F = mg):</span>
-            <span className="font-mono font-bold text-slate-800">{loadN.toFixed(2)} N</span>
-          </div>
-        </div>
-
-        {/* Card 2: Spring Material Selection */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider block mb-2">
-              Spring Material
-            </label>
-            <select
-              value={selectedSpringIdx}
-              onChange={e => setSelectedSpringIdx(parseInt(e.target.value))}
-              className="w-full text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
-            >
-              {SPRING_TYPES.map((sp, idx) => (
-                <option key={sp.name} value={idx}>
-                  {sp.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Spring Constant k:</span>
-            <span className="font-mono font-bold text-slate-800">{activeSpring.springConstantK} N/m</span>
-          </div>
-        </div>
-
-        {/* Card 3: Extension Readings */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-1">
-              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Extension (Δx)</span>
-              <span className="text-sm font-mono font-bold text-emerald-600">{staticExtensionCm.toFixed(2)} cm</span>
-            </div>
-            <div className="text-[11px] text-slate-500">
-              Scale Reading: {equilibriumPositionCm.toFixed(2)} cm
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Period T = 2π√(M/k):</span>
-            <span className="font-mono font-bold text-slate-800">{theoreticalPeriodT.toFixed(3)} s</span>
-          </div>
-        </div>
-
-        {/* Card 4: Action Button */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider block mb-1">
-              Data Recording
-            </span>
-            <div className="text-[11px] text-slate-500">
-              Add current load, extension, and oscillation period to table
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100">
-            <button
-              onClick={addObservation}
-              className="w-full py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white active:scale-95 flex items-center justify-center gap-1.5 shadow-sm transition"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Record Reading
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Observation Table & Data Analysis */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-          <div>
-            <h3 className="text-base font-bold text-slate-900">Observation Table</h3>
-            <p className="text-xs text-slate-500">
-              Verification of Hooke&apos;s Law: <span className="font-semibold text-slate-700">F ∝ Δx</span> and Determination of Spring Constant <span className="font-semibold text-slate-700">k</span>
-            </p>
-          </div>
-
-          {observationTable.length > 0 && (
-            <button
-              onClick={() => setObservationTable([])}
-              className="text-xs text-rose-600 hover:text-rose-700 flex items-center gap-1 font-medium transition"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Clear Table
-            </button>
+          {kit.placed.stand && (
+            <g filter="url(#lk-shadow)">
+              <rect x={90} y={BENCH_Y - 10} width={150} height={10} rx={2} fill="url(#lk-metal)" />
+              <rect x={110} y={18} width={7} height={BENCH_Y - 26} fill="url(#lk-metal)" />
+              <rect x={110} y={24} width={SX - 100} height={7} fill="url(#lk-metal)" />
+              {kit.placed.scale && <rect x={SCX - 6} y={SC_TOP - 14} width={56} height={6} fill="url(#lk-metal)" />}
+            </g>
           )}
-        </div>
+          {kit.placed.scale && <MetreScale />}
+          {kit.placed.spring && <SpringCoil y1={springEnd} color={spring.color} />}
 
-        {observationTable.length === 0 ? (
-          <div className="text-center py-8 text-slate-400 text-xs bg-slate-50 rounded-lg border border-dashed border-slate-200">
-            No readings recorded yet. Vary mass, observe pointer on mirror scale, and click &quot;Record Reading&quot;.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold">
-                  <th className="py-2.5 px-3">#</th>
-                  <th className="py-2.5 px-3">Mass M (g)</th>
-                  <th className="py-2.5 px-3">Load F = mg (N)</th>
-                  <th className="py-2.5 px-3">Scale Reading (cm)</th>
-                  <th className="py-2.5 px-3">Extension Δx (cm)</th>
-                  <th className="py-2.5 px-3">Spring Constant k (N/m)</th>
-                  <th className="py-2.5 px-3">Time for 20 Osc (s)</th>
-                  <th className="py-2.5 px-3">Period T (s)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {observationTable.map(row => (
-                  <tr key={row.srNo} className="hover:bg-slate-50/80 transition">
-                    <td className="py-2.5 px-3 font-mono text-slate-500">{row.srNo}</td>
-                    <td className="py-2.5 px-3 font-mono font-semibold text-slate-800">{row.massGrams}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-sky-600">{row.loadNewtons.toFixed(3)}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-800">{row.scaleReadingCm.toFixed(2)}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-emerald-600">{row.extensionCm.toFixed(2)}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-indigo-600">{row.calculatedK.toFixed(2)}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600">{row.timeFor20OscSec ? `${row.timeFor20OscSec} s` : '—'}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600">{row.timePeriodT ? `${row.timePeriodT} s` : '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+          {hangerPlaced && (
+            <g>
+              <line x1={SX} y1={pointerY} x2={SCX + 2} y2={pointerY} stroke={LAB_COLORS.red} strokeWidth={1.6} />
+              <path d={`M${SCX - 6} ${pointerY - 3} L${SCX + 2} ${pointerY} L${SCX - 6} ${pointerY + 3}Z`} fill={LAB_COLORS.red} />
+              <line x1={SX} y1={pointerY} x2={SX} y2={pointerY + 78} stroke="#52606D" strokeWidth={2.5} />
+              <rect x={SX - 24} y={pointerY + 76} width={48} height={5} rx={2} fill="#52606D" />
+              {Array.from({ length: n }).map((_, i) => <SlottedMass key={i} x={SX} y={pointerY + 76 - i * 8} />)}
+              <text x={SX - 30} y={pointerY + 96} fontSize={10} fill={LAB_COLORS.muted}>hanger · {n * SLOT_G} g</text>
+              {hover === 'hanger' && <rect x={SX - 34} y={pointerY + 6} width={68} height={82} rx={8} fill="none" stroke={LAB_COLORS.emerald} strokeWidth={2} strokeDasharray="5 3" />}
+              {overLimit && <text x={SX - 100} y={pointerY + 116} fontSize={11} fontWeight={700} fill={LAB_COLORS.red}>Beyond elastic limit!</text>}
+            </g>
+          )}
 
-        {/* Theoretical Formula Reference */}
-        <div className="mt-5 p-4 rounded-xl bg-sky-50/70 border border-sky-100 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 text-xs text-sky-950">
-          <div>
-            <div className="font-bold text-sky-900 mb-0.5">Key Formulae:</div>
-            <ul className="list-disc list-inside text-sky-800 space-y-0.5">
-              <li><strong>Hooke&apos;s Law:</strong> Restoring force is directly proportional to extension: <span className="font-mono font-semibold">F = k · Δx</span>.</li>
-              <li><strong>Spring Constant:</strong> <span className="font-mono font-semibold">k = F / Δx = (M · g) / Δx</span> (in N/m).</li>
-              <li><strong>Oscillation Period:</strong> <span className="font-mono font-semibold">T = 2π · √(M / k)</span>.</li>
-            </ul>
-          </div>
-          <div className="bg-white px-4 py-3 rounded-lg border border-sky-200 text-center shrink-0">
-            <div className="text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Hooke&apos;s Law</div>
-            <div className="font-mono font-bold text-sm text-sky-600 mt-0.5">F = k · Δx</div>
-          </div>
-        </div>
-      </div>
-    </div>
+          {/* Box of slotted masses */}
+          {kit.placed.masses && (
+            <g>
+              <rect x={TRAY_ZONE.x} y={BENCH_Y - 14} width={TRAY_ZONE.w} height={14} rx={3} fill="#CBD5E1" stroke={hover === 'tray' ? LAB_COLORS.emerald : '#94A3B8'} strokeWidth={hover === 'tray' ? 2.5 : 1} />
+              {Array.from({ length: Math.max(0, TRAY_COUNT - n - 1) }).map((_, i) => <SlottedMass key={i} x={530} y={BENCH_Y - 14 - i * 8} />)}
+              <text x={TRAY_ZONE.x + 100} y={BENCH_Y + 22} textAnchor="middle" fontSize={10} fill="#FFF7ED">Slotted masses (50 g ± 0.5 g) · {TRAY_COUNT - n} left</text>
+              {ready && n < TRAY_COUNT && (
+                <Draggable svgRef={svgRef} {...TRAY_REST} disabled={!canAdd} label="50 gram slotted mass: put on hanger"
+                  onDrag={p => setHover(pointInRect(p, { x: SX - 60, y: pointerY, w: 120, h: 110 }) ? 'hanger' : null)}
+                  onDrop={p => { setHover(null); if (isKey(p, TRAY_REST) || pointInRect(p, { x: SX - 60, y: pointerY, w: 120, h: 110 })) addMass(); }}>
+                  <SlottedMass x={0} y={0} />
+                  <text y={-12} textAnchor="middle" fontSize={9} fill={LAB_COLORS.navy}>50 g</text>
+                </Draggable>
+              )}
+            </g>
+          )}
+          {ready && n > 0 && dir === 'unloading' && (
+            <Draggable svgRef={svgRef} x={SX} y={pointerY + 76 - (n - 1) * 8} disabled={!canRemove} label="Top mass on hanger: lift off into the box"
+              onDrag={p => setHover(pointInRect(p, TRAY_ZONE) ? 'tray' : null)}
+              onDrop={p => { setHover(null); if (isKey(p, { x: SX, y: pointerY + 76 - (n - 1) * 8 }) || pointInRect(p, TRAY_ZONE)) removeMass(); }}>
+              <rect x={-22} y={-10} width={44} height={12} fill="transparent" stroke={canRemove ? LAB_COLORS.emerald : 'none'} strokeDasharray="3 2" />
+            </Draggable>
+          )}
+
+          {/* Student's eye: drag to the pointer's level to avoid parallax */}
+          {ready && (
+            <g>
+              <line x1={EYE_X} y1={SC_TOP - 4} x2={EYE_X} y2={BENCH_Y - 30} stroke={LAB_COLORS.line} strokeDasharray="2 4" />
+              <line x1={EYE_X - 14} y1={eyeY} x2={SCX + 2} y2={pointerY} stroke={level ? LAB_COLORS.emerald : '#D97706'} strokeWidth={1.2} strokeDasharray="4 3" />
+              <g role="slider" tabIndex={0} aria-label="Eye position: drag or use arrow keys to bring it level with the pointer"
+                aria-valuemin={0} aria-valuemax={40} aria-valuenow={Math.round((eyeY - SC_TOP) / PX)}
+                className="lab-draggable" style={{ cursor: 'ns-resize', touchAction: 'none', outline: 'none' }}
+                onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); eyeDrag.current = true; moveEye(toSvg(e.clientX, e.clientY).y); }}
+                onPointerMove={e => { if (eyeDrag.current) moveEye(toSvg(e.clientX, e.clientY).y); }}
+                onPointerUp={() => { eyeDrag.current = false; }}
+                onPointerCancel={() => { eyeDrag.current = false; }}
+                onKeyDown={e => {
+                  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); moveEye(eyeY + (e.key === 'ArrowDown' ? 1 : -1) * (e.shiftKey ? 9 : 3)); }
+                }}>
+                <rect x={EYE_X - 24} y={eyeY - 16} width={56} height={32} fill="transparent" />
+                <ellipse cx={EYE_X} cy={eyeY} rx={14} ry={8} fill="#FFFFFF" stroke={LAB_COLORS.navy} strokeWidth={1.4} />
+                <circle cx={EYE_X - 4} cy={eyeY} r={4.2} fill={LAB_COLORS.navy} />
+                <text x={EYE_X + 18} y={eyeY + 4} fontSize={9} fontWeight={700} fill={level ? LAB_COLORS.emerald : '#B45309'}>eye</text>
+              </g>
+            </g>
+          )}
+
+          {ready && <Magnifier apparent={apparent} level={level} />}
+          {ready && (
+            <text x={MG.x + 14} y={MG.y + MG.h + 22} fontSize={11} fontWeight={600} fill={settled ? LAB_COLORS.emerald : '#B45309'}>
+              {settled ? 'Hanger at rest — take the reading' : 'Oscillating…'}
+            </text>
+          )}
+
+          <AssemblyLayer svgRef={svgRef} items={ITEMS} placed={kit.placed} onPlace={kit.place} onMessage={setFeedback} shelf={SHELF} />
+        </svg>
+      }
+      side={
+        <>
+          {!ready && <SetupChecklist items={ITEMS} placed={kit.placed} />}
+          <Panel title="Spring" icon={<Weight size={14} />}>
+            <div className="grid grid-cols-3 gap-2">
+              {(Object.keys(SPRINGS) as SpringId[]).map(id => (
+                <LabButton key={id} active={id === springId} onClick={() => reset(id)}>{SPRINGS[id].name.split(' ')[0]}</LabButton>
+              ))}
+            </div>
+            <p className="text-xs mt-2" style={{ color: LAB_COLORS.muted }}>Elastic limit of this spring ≈ {spring.maxLoad} g of slotted load. Changing spring restarts the readings.</p>
+            <ReadoutGrid>
+              <div className="mt-3"><Readout label="Load" value={n * SLOT_G} unit="g" tone={overLimit ? 'bad' : 'default'} /></div>
+              <div className="mt-3"><Readout label="Mode" value={dir === 'loading' ? 'Loading' : 'Unloading'} /></div>
+            </ReadoutGrid>
+            {dir === 'loading' && (
+              <LabButton className="w-full mt-3" disabled={n < 4 || !recordedHere} onClick={() => { setDir('unloading'); setFeedback('Now record the reading at maximum load again, then remove masses one at a time.'); }}>
+                Begin unloading
+              </LabButton>
+            )}
+          </Panel>
+          <Panel title="Read the pointer" icon={<Eye size={14} />}>
+            <div className="flex gap-2">
+              <input type="number" step={0.1} min={0} max={40} inputMode="decimal" aria-label="Pointer reading in cm"
+                className="w-full rounded-xl px-3 py-2 text-sm border" style={{ borderColor: LAB_COLORS.line }}
+                value={entry} onChange={e => setEntry(e.target.value)} placeholder="cm"
+                onKeyDown={e => { if (e.key === 'Enter') record(); }} disabled={!ready || recordedHere} />
+              <LabButton variant="primary" onClick={record} disabled={!ready || recordedHere || !settled}>Record reading</LabButton>
+            </div>
+            {feedback && <p className="text-xs mt-2" style={{ color: LAB_COLORS.muted }}>{feedback}</p>}
+          </Panel>
+          <Panel title="F vs x graph">
+            <FxGraph pts={pts} k={fitK} />
+          </Panel>
+        </>
+      }
+      bottom={
+        <>
+          {fitK !== null && (
+            <ResultBanner title={`Spring constant k ≈ ${fitK.toFixed(1)} N/m`}>
+              Slope of your best-fit F–x line (within the elastic limit, {pts.length} points with both loading and unloading readings, F = mg with g = {G} m/s²).
+              {' '}The points lie on a straight line through the origin, so F ∝ x — Hooke's law is verified.
+              {done && Math.abs(zeroShift) >= 0.2 && <> {' '}Your unloaded zero reading moved by {zeroShift.toFixed(1)} cm: the spring was stretched beyond its elastic limit and has a permanent set.</>}
+              {' '}Calibrated value for this spring: {spring.k} N/m (error {(Math.abs(fitK - spring.k) / spring.k * 100).toFixed(1)} %; slotted masses are only 50 g ± 0.5 g and readings are to ± 0.1 cm).
+            </ResultBanner>
+          )}
+          <ObservationTable
+            columns={['S.No.', 'Load m (g)', 'Reading loading (cm)', 'Reading unloading (cm)', 'Mean reading (cm)', 'Extension x (cm)', 'F = mg (N)']}
+            rows={rows}
+            onClear={() => reset()}
+            emptyText="Set up the apparatus, then read the pointer with no slotted mass and press “Record reading”."
+          />
+        </>
+      }
+    />
   );
 };
 

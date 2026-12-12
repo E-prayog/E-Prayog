@@ -1,937 +1,387 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { RotateCcw, Plus, Trash2, ArrowLeftRight, Sparkles } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Gauge, Cable, Ruler } from 'lucide-react';
+import {
+  LabShell, Panel, LabButton, ObservationTable, ResultBanner, ReadoutGrid, Readout, LAB_COLORS,
+  LabDefs, useSvgPoint, AssemblyLayer, useAssembly, SetupChecklist, LabWall, LabTable, type ShelfItem,
+  WiringLayer, useWiring, seriesLoop, AnalogMeter, meterPosts, PlugKey, plugKeyPosts, seeded, type Terminal,
+} from '../labkit';
+import {
+  GALVO_DIVS, NULL_DIV, useJockeyTap, solveLinear, CellShape, cellPosts, JockeyShape, ScaleMagnifier,
+  ReadingField, parseReading, mean,
+} from './physics/circuitBench';
 
-interface UnknownWireSpec {
-  name: string;
-  material: string;
-  resistivity: number; // Ohm * m
-  wireLengthM: number; // m
-  wireRadiusM: number; // m
-  theoreticalR: number; // Ohms = rho * L / (pi * r^2)
-}
+/* ── Physics model ────────────────────────────────────────────────────────────
+ * Full Wheatstone-network solve (nodes C, D, J with A = 0 V):
+ *   left gap  A–D   right gap  D–C   wire A–J = ρw(l+α)   wire J–C = ρw(100−l+β)
+ *   galvanometer D–J (G = 50 Ω, only while the jockey touches), cell E across A–C.
+ * α, β are the end resistances (as equivalent cm of wire) of the copper strips —
+ * the reason R and X are interchanged and the two results averaged.
+ * Galvanometer figure of merit 25 µA/div → ≈0.85 div per mm near balance, so the null
+ * point is found to the least count of the metre scale (1 mm).
+ */
+const CELL_E = 1.5, CELL_R = 0.6;          // Leclanché cell
+const RHO_WIRE = 0.025;                    // Ω/cm of the bridge wire (constantan)
+const G_RES = 50, FOM = 25e-6;             // galvanometer: ≈0.85 div per mm near balance
+const PLUGS = [1, 2, 2, 5, 10, 20, 20, 50]; // resistance box (Ω)
+const L_TOL = 0.15;                        // cm: reading must match the jockey to the least count
+const MIN_EACH = 2, TARGET_EACH = 3;
 
-const WIRE_SPECS: UnknownWireSpec[] = [
-  {
-    name: 'Nichrome Wire (0.4mm dia, 1.0m)',
-    material: 'Nichrome',
-    resistivity: 1.10e-6,
-    wireLengthM: 1.0,
-    wireRadiusM: 0.0002, // 0.2 mm
-    theoreticalR: (1.10e-6 * 1.0) / (Math.PI * Math.pow(0.0002, 2)) // ~8.75 Ohms
-  },
-  {
-    name: 'Constantan Wire (0.35mm dia, 1.0m)',
-    material: 'Constantan',
-    resistivity: 4.9e-7,
-    wireLengthM: 1.0,
-    wireRadiusM: 0.000175,
-    theoreticalR: (4.9e-7 * 1.0) / (Math.PI * Math.pow(0.000175, 2)) // ~5.09 Ohms
-  },
-  {
-    name: 'Manganin Wire (0.4mm dia, 0.75m)',
-    material: 'Manganin',
-    resistivity: 4.4e-7,
-    wireLengthM: 0.75,
-    wireRadiusM: 0.0002,
-    theoreticalR: (4.4e-7 * 0.75) / (Math.PI * Math.pow(0.0002, 2)) // ~2.63 Ohms
-  },
-  {
-    name: 'Unknown Alloy Wire X',
-    material: 'Special Alloy',
-    resistivity: 1.5e-6,
-    wireLengthM: 0.8,
-    wireRadiusM: 0.00018,
-    theoreticalR: (1.5e-6 * 0.8) / (Math.PI * Math.pow(0.00018, 2)) // ~11.79 Ohms
-  }
+interface WireSpec { id: string; name: string; rho: number; dMm: number; lenCm: number }
+const WIRES: WireSpec[] = [
+  { id: 'nichrome', name: 'Nichrome', rho: 1.10e-6, dMm: 0.50, lenCm: 100 },
+  { id: 'constantan', name: 'Constantan', rho: 4.9e-7, dMm: 0.40, lenCm: 100 },
+  { id: 'manganin', name: 'Manganin', rho: 4.4e-7, dMm: 0.36, lenCm: 80 },
 ];
+const wireR = (w: WireSpec, k: number) => k * (w.rho * (w.lenCm / 100)) / (Math.PI * ((w.dMm / 1000) / 2) ** 2);
 
-interface MetreBridgeObservation {
-  srNo: number;
-  knownR: number; // Ohms
-  balancingLengthCm: number; // l (cm)
-  hundredMinusLCm: number; // 100 - l (cm)
-  calculatedX: number; // Ohms
-  calcRho: number; // Ohm*m
-  status: string;
-}
+type Side = 'normal' | 'swapped';
+interface Reading { side: Side; R: number; l: number; X: number }
+
+const STEPS = ['Set up apparatus', 'Wire the circuit', 'Take out plugs for R', 'Find null point', 'Record l', 'Interchange R & X', 'Resistivity'];
+
+/* ── Geometry ─────────────────────────────────────────────────────────────── */
+const W = 900, H = 620;
+const X0 = 100, X1 = 800, PX = (X1 - X0) / 100, WY = 330;
+const STRIP_Y = 250, GAP1 = [250, 330] as const, GAP2 = [570, 650] as const;
+const TABLE_Y = 492;
+const SHELF = { x: 16, y: 506, w: 868, h: 106 };
+const GALVO = { x: 455, y: 116 };
+const CELL = { x: 190, y: 478 };
+const KEY = { x: 360, y: 452 };
+const BOX = { left: { x: 130, y: 150 }, right: { x: 520, y: 150 } }; // top-left of R box / X coil frames
+const cmX = (cm: number) => X0 + cm * PX;
+const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+
+/* ── Drawings ─────────────────────────────────────────────────────────────── */
+
+const ResistanceBox: React.FC<{ x: number; y: number; out: boolean[]; onToggle?: (i: number) => void }> = ({ x, y, out, onToggle }) => (
+  <g filter="url(#lk-shadow)">
+    <rect x={x} y={y} width={250} height={64} rx={5} fill="#3F2A1D" />
+    <rect x={x + 6} y={y + 6} width={238} height={30} rx={3} fill="#1C1917" />
+    {PLUGS.map((v, i) => {
+      const px = x + 20 + i * 29.5;
+      const isOut = out[i];
+      return (
+        <g key={i} role="button" tabIndex={onToggle ? 0 : -1} aria-pressed={isOut}
+          aria-label={`${v} ohm plug ${isOut ? 'out — click to insert' : 'in — click to take out'}`}
+          className="lab-draggable" style={{ cursor: onToggle ? 'pointer' : 'default', outline: 'none' }}
+          onClick={() => onToggle?.(i)} onKeyDown={e => { if (onToggle && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onToggle(i); } }}>
+          <rect x={px - 13} y={y + 10} width={26} height={22} fill="transparent" />
+          <circle cx={px} cy={y + 21} r={5} fill="#0C0A09" stroke="#CA8A04" />
+          {!isOut && <g><rect x={px - 4} y={y + 9} width={8} height={10} fill="#B45309" /><rect x={px - 6} y={y + 3} width={12} height={8} rx={3} fill="#111827" /></g>}
+          <text x={px} y={y + 50} textAnchor="middle" fontSize={9} fontWeight={700} fill={isOut ? '#FDE68A' : '#D6D3D1'}>{v}</text>
+        </g>
+      );
+    })}
+    <text x={x + 125} y={y + 61} textAnchor="middle" fontSize={7} fill="#A8A29E">RESISTANCE BOX · Ω</text>
+  </g>
+);
+
+const WireCoil: React.FC<{ x: number; y: number; name: string }> = ({ x, y, name }) => (
+  <g filter="url(#lk-shadow)">
+    <rect x={x} y={y + 10} width={250} height={44} rx={5} fill="#E7D3B8" stroke="#A16207" strokeOpacity={0.5} />
+    <path d={Array.from({ length: 26 }, (_, i) => `${i === 0 ? 'M' : 'L'}${x + 14 + i * 8.6} ${y + (i % 2 ? 22 : 42)}`).join(' ')} fill="none" stroke="#78716C" strokeWidth={1.4} />
+    <text x={x + 125} y={y + 66} textAnchor="middle" fontSize={8.5} fontWeight={700} fill={LAB_COLORS.navy}>X · {name} wire</text>
+  </g>
+);
+
+const BridgeBoard: React.FC = () => (
+  <g>
+    <rect x={70} y={228} width={760} height={140} rx={6} fill="url(#lk-wood)" stroke="#A16207" strokeOpacity={0.4} filter="url(#lk-shadow)" />
+    {/* copper strips */}
+    <path d={`M${X0 - 8} ${WY + 4} V${STRIP_Y} H${GAP1[0]} v12 H${X0 + 6} V${WY + 4} Z`} fill="#C2410C" opacity={0.85} />
+    <rect x={GAP1[1]} y={STRIP_Y} width={GAP2[0] - GAP1[1]} height={12} fill="#C2410C" opacity={0.85} />
+    <path d={`M${X1 + 8} ${WY + 4} V${STRIP_Y} H${GAP2[1]} v12 H${X1 - 6} V${WY + 4} Z`} fill="#C2410C" opacity={0.85} />
+    {/* metre scale with mm divisions */}
+    <rect x={X0} y={WY + 6} width={X1 - X0} height={22} fill="#FEF9C3" stroke="#CA8A04" strokeOpacity={0.4} />
+    {Array.from({ length: 1001 }, (_, mm) => (mm % 5 === 0 || PX > 9) ? (
+      <line key={mm} x1={cmX(mm / 10)} x2={cmX(mm / 10)} y1={WY + 6} y2={WY + 6 + (mm % 100 === 0 ? 14 : mm % 10 === 0 ? 9 : 5)} stroke="#713F12" strokeWidth={mm % 10 === 0 ? 0.7 : 0.35} />
+    ) : null)}
+    {Array.from({ length: 11 }, (_, i) => <text key={i} x={cmX(i * 10)} y={WY + 26} textAnchor="middle" fontSize={7.5} fill="#713F12">{i * 10}</text>)}
+    {/* bridge wire */}
+    <line x1={X0} x2={X1} y1={WY} y2={WY} stroke="#64748B" strokeWidth={1.8} />
+    <text x={X0 - 4} y={WY + 48} fontSize={10} fontWeight={700} fill={LAB_COLORS.navy}>A</text>
+    <text x={X1 - 4} y={WY + 48} fontSize={10} fontWeight={700} fill={LAB_COLORS.navy}>C</text>
+    <text x={450} y={STRIP_Y - 6} textAnchor="middle" fontSize={9} fontWeight={700} fill={LAB_COLORS.navy}>D</text>
+    <text x={(GAP1[0] + GAP1[1]) / 2} y={STRIP_Y + 30} textAnchor="middle" fontSize={8} fill={LAB_COLORS.muted}>left gap</text>
+    <text x={(GAP2[0] + GAP2[1]) / 2} y={STRIP_Y + 30} textAnchor="middle" fontSize={8} fill={LAB_COLORS.muted}>right gap</text>
+  </g>
+);
+
+/* ── Shelf ────────────────────────────────────────────────────────────────── */
+const ITEMS: ShelfItem[] = [
+  { id: 'bridge', name: 'Metre bridge', slot: { x: 70, y: 228, w: 760, h: 140 },
+    icon: <g><rect x={-30} y={-6} width={60} height={20} fill="#E9D8C4" stroke="#A16207" /><line x1={-26} x2={26} y1={6} y2={6} stroke="#64748B" /><rect x={-28} y={-6} width={56} height={4} fill="#C2410C" /></g>,
+    hint: 'The metre bridge board lies flat in the middle of the table.' },
+  { id: 'rbox', name: 'Resistance box', requires: ['bridge'], slot: { x: BOX.left.x, y: BOX.left.y, w: 250, h: 64 },
+    icon: <g><rect x={-28} y={-12} width={56} height={24} rx={3} fill="#3F2A1D" />{[0, 1, 2, 3].map(i => <rect key={i} x={-20 + i * 12} y={-16} width={6} height={8} fill="#111827" />)}</g>,
+    hint: 'Connect the resistance box R across the LEFT gap of the bridge.' },
+  { id: 'xwire', name: 'Unknown wire X', requires: ['bridge'], slot: { x: BOX.right.x, y: BOX.right.y, w: 250, h: 64 },
+    icon: <g><rect x={-28} y={-10} width={56} height={22} rx={3} fill="#E7D3B8" stroke="#A16207" /><path d="M-22 6 L-16 -4 L-10 6 L-4 -4 L2 6 L8 -4 L14 6 L20 -4" fill="none" stroke="#78716C" /></g>,
+    hint: 'The unknown wire X goes across the RIGHT gap of the bridge.' },
+  { id: 'galvo', name: 'Galvanometer', slot: { x: GALVO.x - 66, y: GALVO.y - 56, w: 132, h: 112 },
+    icon: <g><rect x={-22} y={-18} width={44} height={36} rx={5} fill="#1F2937" /><rect x={-17} y={-13} width={34} height={18} rx={3} fill="#FFFBEB" /><line x1={0} y1={4} x2={0} y2={-10} stroke="#B91C1C" /></g>,
+    hint: 'Keep the galvanometer behind the bridge, between R and X, so you can see the needle while tapping.' },
+  { id: 'cell', name: 'Leclanché cell', slot: { x: CELL.x - 34, y: CELL.y - 70, w: 68, h: 70 },
+    icon: <g><rect x={-14} y={-18} width={28} height={34} rx={4} fill="url(#lk-glass)" stroke="#94A3B8" /><rect x={-5} y={-16} width={10} height={28} fill="#57534E" /></g>,
+    hint: 'Place the cell on the table in front of the bridge, at the left.' },
+  { id: 'key', name: 'Plug key', slot: { x: KEY.x - 40, y: KEY.y - 40, w: 80, h: 70 },
+    icon: <g><rect x={-24} y={-4} width={48} height={14} rx={2} fill="#3F2A1D" /><rect x={-5} y={-16} width={10} height={14} fill="#111827" /></g>,
+    hint: 'The plug key sits next to the cell so you can open the circuit when not taking a reading.' },
+  { id: 'jockey', name: 'Jockey', requires: ['bridge'], slot: { x: cmX(50) - 20, y: WY - 50, w: 40, h: 56 },
+    icon: <g><path d="M0 18 l-4 -8 h8 Z" fill="#CA8A04" /><rect x={-5} y={-16} width={10} height={26} rx={3} fill="#1F2937" /></g>,
+    hint: 'Rest the jockey on the bridge wire.' },
+];
+const ITEM_IDS = ITEMS.map(i => i.id);
+
+/* ── Component ────────────────────────────────────────────────────────────── */
 
 export const MetreBridgeLab: React.FC = () => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const toSvg = useSvgPoint(svgRef);
+  const kit = useAssembly(ITEM_IDS);
+  const wiring = useWiring();
+  const { contact, tap, press } = useJockeyTap();
+  const [seed] = useState(() => Math.floor(Math.random() * 1e9));
+  const noise = useMemo(() => {
+    const r = seeded(seed);
+    return { alpha: 0.15 + r() * 0.35, beta: 0.1 + r() * 0.35, k: 1 + (r() - 0.5) * 0.03 };
+  }, [seed]);
+  const [wireId, setWireId] = useState(WIRES[1].id);
+  const wire = WIRES.find(w => w.id === wireId) ?? WIRES[0];
+  const X_TRUE = wireR(wire, noise.k);
 
-  // States
-  const [knownR, setKnownR] = useState<number>(10); // Ohms (Resistance Box)
-  const [selectedWireIdx, setSelectedWireIdx] = useState<number>(0);
-  const [jockeyPosCm, setJockeyPosCm] = useState<number>(50.0); // 0 to 100 cm
-  const [isJockeyPressed, setIsJockeyPressed] = useState<boolean>(true);
-  const [isInterchanged, setIsInterchanged] = useState<boolean>(false); // Left/Right gap interchange
-  const [observationTable, setObservationTable] = useState<MetreBridgeObservation[]>([]);
+  const [plugsOut, setPlugsOut] = useState<boolean[]>(PLUGS.map(() => false));
+  const [keyClosed, setKeyClosed] = useState(false);
+  const [side, setSide] = useState<Side>('normal');
+  const [jx, setJx] = useState(30); // jockey position, cm
+  const [lInput, setLInput] = useState('');
+  const [readings, setReadings] = useState<Reading[]>([]);
+  const [msg, setMsg] = useState('');
+  const dragRef = useRef<{ off: number; moved: boolean } | null>(null);
 
-  const isDraggingJockey = useRef(false);
-  const animFrameRef = useRef<number>(0);
-  const timeRef = useRef<number>(0);
+  const R = PLUGS.reduce((s, v, i) => s + (plugsOut[i] ? v : 0), 0);
+  const placed = kit.done;
 
-  const activeWire = WIRE_SPECS[selectedWireIdx];
-  const trueUnknownR = activeWire.theoreticalR;
+  /* Terminals (move with the jockey) */
+  const gp = meterPosts(GALVO.x, GALVO.y), cp = cellPosts(CELL.x, CELL.y), kp = plugKeyPosts(KEY.x, KEY.y);
+  const terminals: Terminal[] = [
+    { id: 'A', x: X0 - 1, y: 292, label: 'A', hidden: !kit.placed.bridge },
+    { id: 'C', x: X1 + 1, y: 292, label: 'C', hidden: !kit.placed.bridge },
+    { id: 'D', x: 450, y: STRIP_Y + 6, hidden: !kit.placed.bridge },
+    { id: 'G-', ...gp.minus, label: 'G', hidden: !kit.placed.galvo },
+    { id: 'G+', ...gp.plus, label: 'G', hidden: !kit.placed.galvo },
+    { id: 'E+', ...cp.plus, label: '+', polarity: '+', hidden: !kit.placed.cell },
+    { id: 'E-', ...cp.minus, label: '−', polarity: '-', hidden: !kit.placed.cell },
+    { id: 'K1', ...kp.a, hidden: !kit.placed.key },
+    { id: 'K2', ...kp.b, hidden: !kit.placed.key },
+    { id: 'J', x: cmX(jx), y: WY - 44 - (contact ? 0 : 6), label: 'J', hidden: !kit.placed.jockey },
+  ];
 
-  // Exact balancing length l (cm) from Wheatstone bridge equation:
-  // Normal: Left gap = R, Right gap = X => R / X = l / (100 - l) => l = 100 * R / (R + X)
-  // Interchanged: Left gap = X, Right gap = R => X / R = l / (100 - l) => l = 100 * X / (R + X)
-  const theoreticalBalanceLengthCm = isInterchanged
-    ? (100 * trueUnknownR) / (knownR + trueUnknownR)
-    : (100 * knownR) / (knownR + trueUnknownR);
+  /* Circuit check */
+  const circuit = useMemo((): { ok: boolean; why: string } => {
+    const f = wiring.find, same = wiring.same;
+    if (wiring.wires.length === 0) return { ok: false, why: 'Join the terminals with wires: cell → key → A and C → cell; galvanometer between D and the jockey.' };
+    const loop = seriesLoop(f, [{ id: 'cell', a: 'E+', b: 'E-' }, { id: 'key', a: 'K1', b: 'K2' }, { id: 'bridge', a: 'A', b: 'C' }]);
+    if (same('A', 'C')) return { ok: false, why: 'A and C are joined directly — that shorts the whole bridge.' };
+    if (same('E+', 'E-')) return { ok: false, why: 'The cell is short-circuited (+ joined to −). Remove that wire.' };
+    if (!loop) return { ok: false, why: 'The cell circuit is not one closed loop: cell → plug key → A … C → back to the cell.' };
+    const gD = same('G-', 'D') ? 'G+' : same('G+', 'D') ? 'G-' : null;
+    if (!gD) return { ok: false, why: 'Connect one galvanometer terminal to the centre strip D.' };
+    if (!same(gD, 'J')) return { ok: false, why: 'Connect the other galvanometer terminal to the jockey J.' };
+    const loopNets = ['E+', 'E-', 'K1', 'K2', 'A', 'C'].map(f);
+    if (loopNets.includes(f('D')) || loopNets.includes(f('J'))) return { ok: false, why: 'The galvanometer branch must not touch the cell circuit except through the bridge.' };
+    return { ok: true, why: '' };
+  }, [wiring]);
+  const ready = placed && circuit.ok;
 
-  // Galvanometer deflection angle (-35 to +35 degrees)
-  // If jockey is at balance point, deflection = 0.
-  // Deflection is proportional to bridge unbalance voltage:
-  // V_unbalance ~ (l / 100) - (R / (R + X))
-  const lengthDiff = jockeyPosCm - theoreticalBalanceLengthCm;
-  const rawDeflection = isJockeyPressed
-    ? Math.max(-35, Math.min(35, lengthDiff * 1.8))
-    : 0;
+  /* Network solve: galvanometer current (A) with the jockey pressed at l cm */
+  const igAt = (l: number): number => {
+    const Rl = Math.max(side === 'normal' ? R : X_TRUE, 1e-4), Rr = Math.max(side === 'normal' ? X_TRUE : R, 1e-4);
+    const gR = 1 / Rl, gX = 1 / Rr, g1 = 1 / (RHO_WIRE * (l + noise.alpha)), g2 = 1 / (RHO_WIRE * (100 - l + noise.beta));
+    const gG = 1 / G_RES, gS = 1 / CELL_R;
+    const [, VD, VJ] = solveLinear([[gX + g2 + gS, -gX, -g2], [-gX, gR + gX + gG, -gG], [-g2, -gG, g1 + g2 + gG]], [CELL_E * gS, 0, 0]);
+    return (VD - VJ) * gG;
+  };
+  const live = ready && keyClosed && contact;
+  const defl = live ? igAt(jx) / FOM : 0;
+  /** Null point = the 1 mm position with the least deflection (what a student judges by eye). */
+  const isNullAt = (l: number): boolean => {
+    const d0 = Math.abs(igAt(l)), dl = Math.abs(igAt(l - 0.1)), dr = Math.abs(igAt(l + 0.1));
+    return d0 / FOM < NULL_DIV * 2 && d0 <= dl && d0 <= dr;
+  };
+  const atNull = live && isNullAt(jx);
 
-  const isNullBalance = isJockeyPressed && Math.abs(lengthDiff) < 0.35;
-
-  // Calculated unknown resistance from current jockey position
-  const clampedJockeyCm = Math.max(0.5, Math.min(99.5, jockeyPosCm));
-  const currentCalculatedX = isInterchanged
-    ? (knownR * clampedJockeyCm) / (100 - clampedJockeyCm)
-    : (knownR * (100 - clampedJockeyCm)) / clampedJockeyCm;
-
-  // Calculated resistivity rho = (pi * r^2 * X) / L_wire
-  const wireArea = Math.PI * Math.pow(activeWire.wireRadiusM, 2);
-  const calculatedResistivity = (wireArea * currentCalculatedX) / activeWire.wireLengthM;
-
-  // Record observation
-  const addObservation = () => {
-    const l = parseFloat(clampedJockeyCm.toFixed(1));
-    const hundredMinusL = parseFloat((100 - l).toFixed(1));
-    const calcX = parseFloat(currentCalculatedX.toFixed(2));
-    const calcRho = parseFloat(calculatedResistivity.toExponential(3));
-
-    const newRecord: MetreBridgeObservation = {
-      srNo: observationTable.length + 1,
-      knownR,
-      balancingLengthCm: l,
-      hundredMinusLCm: hundredMinusL,
-      calculatedX: calcX,
-      calcRho,
-      status: isNullBalance ? '🎯 Null Balance (Zero Deflection)' : Math.abs(lengthDiff) < 2 ? 'Near Balance' : 'Off Balance'
-    };
-
-    setObservationTable([...observationTable, newRecord]);
+  /* Jockey handling: drag = slide (lifted); click without moving = tap. */
+  const onJDown = (e: React.PointerEvent<SVGGElement>) => {
+    if (!kit.placed.jockey) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = { off: toSvg(e.clientX, e.clientY).x - cmX(jx), moved: false };
+    press(false);
+  };
+  const onJMove = (e: React.PointerEvent<SVGGElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const x = toSvg(e.clientX, e.clientY).x - d.off;
+    const cm = clamp(Math.round(((x - X0) / PX) * 10) / 10, 0.5, 99.5);
+    if (Math.abs(cm - jx) >= 0.1) { d.moved = true; setJx(cm); }
+  };
+  const onJUp = () => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (d && !d.moved) doTap();
+  };
+  const doTap = () => {
+    if (!ready) { setMsg(placed ? circuit.why : 'Finish setting up the apparatus first.'); return; }
+    if (!keyClosed) setMsg('Insert the plug in key K first — no current flows with the key open.');
+    else if (R === 0) setMsg('All plugs are in, so R = 0 Ω. Take out plugs from the resistance box to introduce a resistance.');
+    else setMsg('');
+    tap();
+  };
+  const nudge = (d: number) => setJx(v => clamp(Math.round((v + d) * 10) / 10, 0.5, 99.5));
+  const onJKey = (e: React.KeyboardEvent<SVGGElement>) => {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); nudge(e.shiftKey ? -1 : -0.1); }
+    if (e.key === 'ArrowRight') { e.preventDefault(); nudge(e.shiftKey ? 1 : 0.1); }
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); doTap(); }
   };
 
-  // Render Metre Bridge Canvas
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    let animId: number;
-
-    const render = () => {
-      timeRef.current += 0.04;
-      const t = timeRef.current;
-
-      const width = canvas.width;
-      const height = canvas.height;
-
-      // 1. Lab Bench Background
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, width, height);
-
-      // Dot grid
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.035)';
-      const dotSpacing = 24;
-      for (let x = 0; x < width; x += dotSpacing) {
-        for (let y = 0; y < height; y += dotSpacing) {
-          ctx.beginPath();
-          ctx.arc(x, y, 1, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-
-      // Bench gradient
-      const benchGrad = ctx.createLinearGradient(0, 0, 0, height);
-      benchGrad.addColorStop(0, 'rgba(248, 250, 252, 0.6)');
-      benchGrad.addColorStop(1, 'rgba(241, 245, 249, 0.9)');
-      ctx.fillStyle = benchGrad;
-      ctx.fillRect(0, 0, width, height);
-
-      // Metre Bridge Dimensions
-      const boardLeft = 60;
-      const boardRight = width - 60;
-      const boardW = boardRight - boardLeft;
-      const boardTop = 150;
-      const boardH = 130;
-
-      // 2. Heavy Polished Teakwood Baseboard
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.18)';
-      ctx.shadowBlur = 14;
-      ctx.shadowOffsetY = 8;
-
-      const woodGrad = ctx.createLinearGradient(boardLeft, boardTop, boardLeft, boardTop + boardH);
-      woodGrad.addColorStop(0, '#B45309');
-      woodGrad.addColorStop(0.2, '#D97706');
-      woodGrad.addColorStop(0.5, '#92400E');
-      woodGrad.addColorStop(0.8, '#78350F');
-      woodGrad.addColorStop(1, '#451A03');
-      ctx.fillStyle = woodGrad;
-      ctx.beginPath();
-      ctx.roundRect(boardLeft, boardTop, boardW, boardH, 10);
-      ctx.fill();
-      ctx.restore();
-
-      // Board border inlay
-      ctx.strokeStyle = '#FDE68A';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      // Wood grain lines
-      ctx.strokeStyle = 'rgba(120, 53, 15, 0.2)';
-      ctx.lineWidth = 0.9;
-      for (let i = 1; i <= 6; i++) {
-        const yg = boardTop + (boardH / 7) * i;
-        ctx.beginPath();
-        ctx.moveTo(boardLeft + 10, yg);
-        ctx.bezierCurveTo(
-          boardLeft + boardW * 0.3, yg + 3,
-          boardLeft + boardW * 0.7, yg - 3,
-          boardRight - 10, yg
-        );
-        ctx.stroke();
-      }
-
-      // 3. Thick Brass / Copper Strips (L-shaped Left Strip, Central Strip, L-shaped Right Strip)
-      const stripH = 18;
-      const stripY = boardTop + 14;
-
-      const drawBrassStrip = (sx: number, sy: number, sw: number, sh: number) => {
-        const brassGrad = ctx.createLinearGradient(sx, sy, sx, sy + sh);
-        brassGrad.addColorStop(0, '#FEF08A');
-        brassGrad.addColorStop(0.3, '#F59E0B');
-        brassGrad.addColorStop(0.7, '#D97706');
-        brassGrad.addColorStop(1, '#78350F');
-        ctx.fillStyle = brassGrad;
-        ctx.beginPath();
-        ctx.roundRect(sx, sy, sw, sh, 3);
-        ctx.fill();
-        ctx.strokeStyle = '#B45309';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      };
-
-      const drawBrassScrew = (bx: number, by: number) => {
-        ctx.fillStyle = '#FEF08A';
-        ctx.beginPath();
-        ctx.arc(bx, by, 4.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = '#78350F';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = '#451A03';
-        ctx.fillRect(bx - 3, by - 0.75, 6, 1.5);
-      };
-
-      // Scale range for wire
-      const scaleStartPx = boardLeft + 45;
-      const scaleEndPx = boardRight - 45;
-      const scaleLenPx = scaleEndPx - scaleStartPx;
-
-      const wireY = boardTop + 88;
-
-      // Left L-Strip: horizontal part + vertical drop to wire left
-      drawBrassStrip(boardLeft + 20, stripY, 110, stripH);
-      drawBrassStrip(boardLeft + 20, stripY, 26, wireY - stripY + 6);
-      drawBrassScrew(boardLeft + 33, wireY);
-      drawBrassScrew(boardLeft + 110, stripY + stripH / 2);
-
-      // Central Strip: middle with terminals for Left Gap, Right Gap, and Galvanometer
-      const centralW = boardW * 0.42;
-      const centralX = boardLeft + (boardW - centralW) / 2;
-      drawBrassStrip(centralX, stripY, centralW, stripH);
-      drawBrassScrew(centralX + 15, stripY + stripH / 2); // Left gap terminal
-      drawBrassScrew(centralX + centralW / 2, stripY + stripH / 2); // Center D terminal (galvanometer)
-      drawBrassScrew(centralX + centralW - 15, stripY + stripH / 2); // Right gap terminal
-
-      // Right L-Strip: horizontal part + vertical drop to wire right
-      const rightStripX = boardRight - 130;
-      drawBrassStrip(rightStripX, stripY, 110, stripH);
-      drawBrassStrip(boardRight - 46, stripY, 26, wireY - stripY + 6);
-      drawBrassScrew(boardRight - 33, wireY);
-      drawBrassScrew(rightStripX + 15, stripY + stripH / 2);
-
-      // 4. Resistance Box in Left Gap & Unknown Resistor in Right Gap (or interchanged)
-      const leftGapMidX = (boardLeft + 110 + centralX + 15) / 2;
-      const rightGapMidX = (centralX + centralW - 15 + rightStripX + 15) / 2;
-
-      const leftIsR = !isInterchanged;
-
-      // Component in Left Gap
-      const comp1X = leftGapMidX;
-      const comp1Y = boardTop - 45;
-
-      // Draw Resistance Box
-      const drawResistanceBox = (cx: number, cy: number, val: number) => {
-        ctx.save();
-        ctx.shadowColor = 'rgba(0,0,0,0.15)';
-        ctx.shadowBlur = 8;
-        ctx.shadowOffsetY = 4;
-        // Wooden Box
-        ctx.fillStyle = '#78350F';
-        ctx.beginPath();
-        ctx.roundRect(cx - 45, cy - 25, 90, 50, 6);
-        ctx.fill();
-        ctx.restore();
-
-        // Top ebonite / brass plate
-        ctx.fillStyle = '#1E293B';
-        ctx.beginPath();
-        ctx.roundRect(cx - 41, cy - 21, 82, 42, 4);
-        ctx.fill();
-
-        // Brass plugs
-        for (let p = -3; p <= 3; p += 2) {
-          ctx.fillStyle = '#F59E0B';
-          ctx.beginPath();
-          ctx.arc(cx + p * 11, cy - 6, 4, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        // Label
-        ctx.fillStyle = '#38BDF8';
-        ctx.font = 'bold 10px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(`R-BOX: ${val} Ω`, cx, cy + 12);
-
-        // Connecting Wires to gap terminals
-        ctx.strokeStyle = '#DC2626';
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.moveTo(cx - 35, cy + 25);
-        ctx.lineTo(boardLeft + 110, stripY + stripH / 2);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(cx + 35, cy + 25);
-        ctx.lineTo(centralX + 15, stripY + stripH / 2);
-        ctx.stroke();
-      };
-
-      // Draw Unknown Resistor Coil
-      const drawUnknownResistor = (cx: number, cy: number, wireName: string, rVal: number) => {
-        ctx.save();
-        ctx.shadowColor = 'rgba(0,0,0,0.15)';
-        ctx.shadowBlur = 8;
-        ctx.shadowOffsetY = 4;
-        // Bakelite reel
-        ctx.fillStyle = '#334155';
-        ctx.beginPath();
-        ctx.roundRect(cx - 40, cy - 25, 80, 50, 6);
-        ctx.fill();
-        ctx.restore();
-
-        // Copper wire coil loops
-        ctx.strokeStyle = '#EA580C';
-        ctx.lineWidth = 2;
-        for (let loop = -2; loop <= 2; loop++) {
-          ctx.beginPath();
-          ctx.ellipse(cx, cy + loop * 5, 24, 4, 0, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-
-        // Label
-        ctx.fillStyle = '#FDE047';
-        ctx.font = 'bold 9px system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('UNKNOWN (X)', cx, cy - 10);
-        ctx.fillStyle = '#94A3B8';
-        ctx.font = '8px monospace';
-        ctx.fillText(`${wireName.split(' ')[0]} Coil`, cx, cy + 16);
-
-        // Connecting wires to gap terminals
-        ctx.strokeStyle = '#2563EB';
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.moveTo(cx - 30, cy + 25);
-        ctx.lineTo(centralX + centralW - 15, stripY + stripH / 2);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(cx + 30, cy + 25);
-        ctx.lineTo(rightStripX + 15, stripY + stripH / 2);
-        ctx.stroke();
-      };
-
-      if (leftIsR) {
-        drawResistanceBox(comp1X, comp1Y, knownR);
-        drawUnknownResistor(rightGapMidX, comp1Y, activeWire.material, trueUnknownR);
-      } else {
-        drawUnknownResistor(comp1X, comp1Y, activeWire.material, trueUnknownR);
-        drawResistanceBox(rightGapMidX, comp1Y, knownR);
-      }
-
-      // 5. Millimeter Ruler (0 to 100 cm)
-      const rulerY = wireY + 8;
-      ctx.fillStyle = '#FEF3C7'; // Pale yellow ruler
-      ctx.fillRect(scaleStartPx - 10, rulerY, scaleLenPx + 20, 18);
-      ctx.strokeStyle = '#D97706';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(scaleStartPx - 10, rulerY, scaleLenPx + 20, 18);
-
-      ctx.fillStyle = '#0F172A';
-      ctx.font = '7px monospace';
-      ctx.textAlign = 'center';
-
-      for (let cm = 0; cm <= 100; cm += 2) {
-        const rx = scaleStartPx + (cm / 100) * scaleLenPx;
-        const isTen = cm % 10 === 0;
-        const isFive = cm % 5 === 0;
-        const markH = isTen ? 9 : isFive ? 5 : 3;
-
-        ctx.strokeStyle = '#0F172A';
-        ctx.lineWidth = isTen ? 1.2 : 0.6;
-        ctx.beginPath();
-        ctx.moveTo(rx, rulerY);
-        ctx.lineTo(rx, rulerY + markH);
-        ctx.stroke();
-
-        if (isTen) {
-          ctx.fillText(`${cm}`, rx, rulerY + 14);
-        }
-      }
-
-      // 6. 100 cm Constantan/Manganin Stretched Wire
-      ctx.save();
-      ctx.strokeStyle = '#D97706';
-      ctx.lineWidth = 2.5;
-      ctx.shadowColor = 'rgba(217, 119, 6, 0.4)';
-      ctx.shadowBlur = 3;
-      ctx.beginPath();
-      ctx.moveTo(scaleStartPx - 12, wireY);
-      ctx.lineTo(scaleEndPx + 12, wireY);
-      ctx.stroke();
-      ctx.restore();
-
-      // 7. Sensitive Center-Zero Galvanometer
-      const galvX = width / 2;
-      const galvY = boardTop - 45;
-      const galvR = 34;
-
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.18)';
-      ctx.shadowBlur = 10;
-      ctx.shadowOffsetY = 4;
-      // Round Galvanometer casing
-      ctx.fillStyle = '#1E293B';
-      ctx.beginPath();
-      ctx.arc(galvX, galvY, galvR, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#64748B';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.restore();
-
-      // Galvanometer Dial Face
-      ctx.fillStyle = '#F8FAFC';
-      ctx.beginPath();
-      ctx.arc(galvX, galvY, galvR - 4, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Center-Zero Scale Arc (-30 to +30)
-      ctx.strokeStyle = '#0F172A';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(galvX, galvY + 12, 28, -Math.PI * 0.72, -Math.PI * 0.28);
-      ctx.stroke();
-
-      // Scale Ticks on Galvanometer
-      for (let gTick = -30; gTick <= 30; gTick += 10) {
-        const rad = (-90 + gTick * 1.2) * (Math.PI / 180);
-        const tx1 = galvX + Math.cos(rad) * 28;
-        const ty1 = galvY + 12 + Math.sin(rad) * 28;
-        const tx2 = galvX + Math.cos(rad) * 22;
-        const ty2 = galvY + 12 + Math.sin(rad) * 22;
-        ctx.beginPath();
-        ctx.moveTo(tx1, ty1);
-        ctx.lineTo(tx2, ty2);
-        ctx.stroke();
-      }
-
-      ctx.fillStyle = '#0F172A';
-      ctx.font = 'bold 7px system-ui';
-      ctx.textAlign = 'center';
-      ctx.fillText('0', galvX, galvY - 14);
-      ctx.fillText('30', galvX - 18, galvY - 8);
-      ctx.fillText('30', galvX + 18, galvY - 8);
-      ctx.fillStyle = '#0EA5E9';
-      ctx.font = 'bold 8px system-ui';
-      ctx.fillText('GALVANOMETER', galvX, galvY + 22);
-
-      // Galvanometer Deflecting Needle (with gentle realistic jitter)
-      const jitter = isJockeyPressed && !isNullBalance ? Math.sin(t * 20) * 0.3 : 0;
-      const needleAngleDeg = -90 + (rawDeflection + jitter) * 1.2;
-      const needleAngleRad = needleAngleDeg * (Math.PI / 180);
-
-      ctx.strokeStyle = isNullBalance ? '#10B981' : '#EF4444';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(galvX, galvY + 12);
-      ctx.lineTo(galvX + Math.cos(needleAngleRad) * 26, galvY + 12 + Math.sin(needleAngleRad) * 26);
-      ctx.stroke();
-
-      // Center pivot
-      ctx.fillStyle = '#0F172A';
-      ctx.beginPath();
-      ctx.arc(galvX, galvY + 12, 3, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Connecting Wire from Central Terminal D to Galvanometer Top
-      ctx.strokeStyle = '#059669';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(centralX + centralW / 2, stripY + stripH / 2);
-      ctx.lineTo(galvX, galvY + galvR);
-      ctx.stroke();
-
-      // 8. Jockey & Sliding Contact
-      const jockeyPx = scaleStartPx + (clampedJockeyCm / 100) * scaleLenPx;
-      const jockeyTipY = wireY;
-
-      // Connecting Wire from Galvanometer to Jockey
-      ctx.strokeStyle = '#6366F1';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(galvX, galvY - galvR);
-      ctx.bezierCurveTo(galvX, boardTop - 60, jockeyPx, boardTop - 20, jockeyPx, jockeyTipY - 32);
-      ctx.stroke();
-
-      // Draw Brass Knife-Edge Jockey
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.2)';
-      ctx.shadowBlur = 8;
-      ctx.shadowOffsetY = 4;
-
-      // Jockey Handle (Insulated Ebonite grip)
-      const handleGrad = ctx.createLinearGradient(jockeyPx - 7, jockeyTipY - 36, jockeyPx + 7, jockeyTipY - 36);
-      handleGrad.addColorStop(0, '#1E293B');
-      handleGrad.addColorStop(0.5, '#475569');
-      handleGrad.addColorStop(1, '#0F172A');
-      ctx.fillStyle = handleGrad;
-      ctx.beginPath();
-      ctx.roundRect(jockeyPx - 7, jockeyTipY - 36, 14, 22, 3);
-      ctx.fill();
-
-      // Brass knife-edge wedge
-      ctx.fillStyle = '#F59E0B';
-      ctx.beginPath();
-      ctx.moveTo(jockeyPx - 5, jockeyTipY - 14);
-      ctx.lineTo(jockeyPx + 5, jockeyTipY - 14);
-      ctx.lineTo(jockeyPx + 1, jockeyTipY);
-      ctx.lineTo(jockeyPx - 1, jockeyTipY);
-      ctx.closePath();
-      ctx.fill();
-      ctx.strokeStyle = '#B45309';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.restore();
-
-      // Jockey Active Glow / Contact Point Indicator
-      if (isJockeyPressed) {
-        ctx.fillStyle = isNullBalance ? '#10B981' : '#0EA5E9';
-        ctx.beginPath();
-        ctx.arc(jockeyPx, jockeyTipY, 4, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Jockey badge / position tooltip
-      ctx.fillStyle = isNullBalance ? '#10B981' : '#0EA5E9';
-      ctx.beginPath();
-      ctx.roundRect(jockeyPx - 28, jockeyTipY - 58, 56, 18, 4);
-      ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 9px monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(`l = ${clampedJockeyCm.toFixed(1)} cm`, jockeyPx, jockeyTipY - 46);
-
-      // 9. Null Balance Status Indicator Banner in Canvas
-      const bannerW = 320;
-      const bannerH = 34;
-      const bannerX = width / 2 - bannerW / 2;
-      const bannerY = 16;
-
-      ctx.save();
-      let bBg = 'rgba(241, 245, 249, 0.95)';
-      let bBorder = '#CBD5E1';
-      let bTitle = `Galvanometer Deflection: ${rawDeflection > 0 ? '+' : ''}${rawDeflection.toFixed(1)}°`;
-      let bSub = `Slide jockey to find Null Deflection (θ = 0°)`;
-
-      if (isNullBalance) {
-        bBg = 'rgba(236, 253, 245, 0.95)';
-        bBorder = '#10B981';
-        bTitle = '🎯 NULL POINT FOUND (θ = 0.0°) — WHEATSTONE BALANCED';
-        bSub = `l = ${clampedJockeyCm.toFixed(1)} cm | (100 - l) = ${(100 - clampedJockeyCm).toFixed(1)} cm | X = ${currentCalculatedX.toFixed(2)} Ω`;
-      } else if (Math.abs(lengthDiff) < 2) {
-        bBg = 'rgba(254, 243, 199, 0.95)';
-        bBorder = '#F59E0B';
-        bTitle = `⚡ Near Balance Point (Δl = ${lengthDiff.toFixed(1)} cm)`;
-        bSub = `Fine-tune jockey position to achieve null point`;
-      }
-
-      ctx.fillStyle = bBg;
-      ctx.beginPath();
-      ctx.roundRect(bannerX, bannerY, bannerW, bannerH, 6);
-      ctx.fill();
-      ctx.strokeStyle = bBorder;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      ctx.fillStyle = isNullBalance ? '#065F46' : Math.abs(lengthDiff) < 2 ? '#92400E' : '#0F172A';
-      ctx.font = 'bold 11px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(bTitle, bannerX + bannerW / 2, bannerY + 14);
-
-      ctx.fillStyle = isNullBalance ? '#059669' : '#64748B';
-      ctx.font = '10px system-ui, sans-serif';
-      ctx.fillText(bSub, bannerX + bannerW / 2, bannerY + 28);
-      ctx.restore();
-
-      animId = requestAnimationFrame(render);
-    };
-
-    animId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animId);
-  }, [
-    knownR,
-    selectedWireIdx,
-    jockeyPosCm,
-    isJockeyPressed,
-    isInterchanged,
-    clampedJockeyCm,
-    currentCalculatedX,
-    calculatedResistivity,
-    trueUnknownR,
-    activeWire,
-    theoreticalBalanceLengthCm,
-    lengthDiff,
-    rawDeflection,
-    isNullBalance
-  ]);
-
-  // Pointer interactions for dragging jockey
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * canvas.width;
-    const y = ((e.clientY - rect.top) / rect.height) * canvas.height;
-
-    const boardLeft = 60;
-    const boardRight = canvas.width - 60;
-    const scaleStartPx = boardLeft + 45;
-    const scaleEndPx = boardRight - 45;
-    const scaleLenPx = scaleEndPx - scaleStartPx;
-
-    const jockeyPx = scaleStartPx + (clampedJockeyCm / 100) * scaleLenPx;
-    const wireY = 150 + 88;
-
-    // If near jockey or clicking along the wire/ruler area
-    if (Math.abs(x - jockeyPx) < 30 || (y >= wireY - 40 && y <= wireY + 40)) {
-      isDraggingJockey.current = true;
-      (e.target as HTMLElement).setPointerCapture(e.pointerId);
-
-      const frac = (x - scaleStartPx) / scaleLenPx;
-      const newCm = Math.max(0.5, Math.min(99.5, Math.round(frac * 1000) / 10));
-      setJockeyPosCm(newCm);
-    }
+  /* Recording */
+  const record = () => {
+    const l = parseReading(lInput);
+    if (l === null) { setMsg('Type the balancing length l you read on the scale (in cm, to 0.1 cm).'); return; }
+    if (!keyClosed || R === 0) { setMsg('Close the key and set a resistance R before recording.'); return; }
+    if (!isNullAt(jx)) { setMsg('The galvanometer still deflects at this point. Tap on both sides and move the jockey until tapping gives no deflection.'); return; }
+    if (Math.abs(l - jx) > L_TOL) { setMsg(`Read the scale again with the magnifier — the jockey is not at ${l.toFixed(1)} cm.`); return; }
+    const lr = Math.round(l * 10) / 10;
+    const X = side === 'normal' ? (R * (100 - lr)) / lr : (R * lr) / (100 - lr);
+    setReadings(rs => [...rs, { side, R, l: lr, X }]);
+    setLInput('');
+    const n = readings.filter(r => r.side === side).length + 1;
+    setMsg(n >= TARGET_EACH
+      ? (side === 'normal' ? 'Good. Now interchange R and X (button below) and repeat — this cancels the end error.' : 'Recorded. See the result below.')
+      : 'Recorded. Change R (take out / insert plugs) and find the new null point.');
+    press(false);
   };
+  const nN = readings.filter(r => r.side === 'normal'), nS = readings.filter(r => r.side === 'swapped');
+  const xN = mean(nN.map(r => r.X)), xS = mean(nS.map(r => r.X));
+  const showResult = nN.length >= MIN_EACH && nS.length >= MIN_EACH;
+  const Xmean = (xN + xS) / 2;
+  const rhoExp = (Xmean * Math.PI * ((wire.dMm / 1000) / 2) ** 2) / (wire.lenCm / 100);
+  const errPct = (Math.abs(rhoExp - wire.rho) / wire.rho) * 100;
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !isDraggingJockey.current) return;
+  const stepIdx = !placed ? 0 : !circuit.ok ? 1 : R === 0 ? 2 : showResult ? 6 : nN.length >= MIN_EACH ? 5 : readings.length > 0 ? 4 : 3;
+  const hint = !placed
+    ? `Drag each piece of apparatus from the shelf onto its outline (${kit.count}/${kit.total}). Order: bridge first, then R, X and the jockey.`
+    : !circuit.ok ? `Wiring: press a terminal and drag to another (or click one, then the other). ${circuit.why}`
+      : !keyClosed ? 'Circuit is correct. Insert the plug in key K, then take some plugs out of the resistance box.'
+        : R === 0 ? 'Take out plugs from the resistance box (click a plug) so R is close to the expected X (a few ohms).'
+          : contact ? (atNull ? 'No deflection — this is the null point. Read l in the magnifier and record it.' : `Deflection ${defl > 0 ? 'right' : 'left'} by ${Math.min(Math.abs(defl), GALVO_DIVS).toFixed(1)} div. Move the jockey the way that reduces it.`)
+            : 'Slide the jockey along the wire (drag), then click it to tap. Deflections on opposite sides of a point mean the null point lies between. Use ← → for 1 mm steps.';
 
-    const rect = canvas.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * canvas.width;
-
-    const boardLeft = 60;
-    const boardRight = canvas.width - 60;
-    const scaleStartPx = boardLeft + 45;
-    const scaleEndPx = boardRight - 45;
-    const scaleLenPx = scaleEndPx - scaleStartPx;
-
-    const frac = (x - scaleStartPx) / scaleLenPx;
-    const newCm = Math.max(0.5, Math.min(99.5, Math.round(frac * 1000) / 10));
-    setJockeyPosCm(newCm);
+  const reset = () => {
+    kit.reset(); wiring.clear(); setPlugsOut(PLUGS.map(() => false)); setKeyClosed(false); setSide('normal');
+    setJx(30); setReadings([]); setLInput(''); setMsg(''); press(false);
   };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    isDraggingJockey.current = false;
-    try {
-      (e.target as HTMLElement).releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
-  };
+  const leftIsR = side === 'normal';
 
   return (
-    <div className="flex flex-col gap-6 w-full max-w-6xl mx-auto p-4 select-none">
-      {/* Simulation Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-sky-500" />
-            Metre Bridge — Unknown Resistance & Specific Resistance
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Determine unknown resistance <span className="font-semibold text-slate-700">X = R(100 - l)/l</span> and specific resistance (resistivity) <span className="font-semibold text-slate-700">ρ = (πr²X) / L</span> using Wheatstone bridge principle.
-          </p>
-        </div>
+    <LabShell
+      title="Metre Bridge — Resistance & Resistivity of a Wire"
+      subtitle="Assemble the bridge, wire it, find the null point with the jockey, then interchange R and X. X = R(100 − l)/l and ρ = Xπd²/4L."
+      accent={LAB_COLORS.blue}
+      steps={STEPS}
+      currentStep={stepIdx}
+      hint={hint}
+      onReset={reset}
+      bench={
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Metre bridge bench">
+          <LabDefs />
+          <LabWall width={W} height={H} />
+          <LabTable y={TABLE_Y} width={W} height={H - TABLE_Y} />
 
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => setIsInterchanged(!isInterchanged)}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition ${
-              isInterchanged
-                ? 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
-                : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
-            }`}
-            title="Interchange R-Box and Unknown Resistor to eliminate end errors"
-          >
-            <ArrowLeftRight className="w-3.5 h-3.5" />
-            {isInterchanged ? 'Gaps: Interchanged (X in Left, R in Right)' : 'Gaps: Normal (R in Left, X in Right)'}
-          </button>
-        </div>
-      </div>
-
-      {/* Main Simulation Stage Canvas */}
-      <div className="relative bg-white rounded-2xl border border-slate-200 shadow-md overflow-hidden flex flex-col items-center">
-        <canvas
-          ref={canvasRef}
-          width={900}
-          height={320}
-          className="w-full h-auto cursor-ew-resize touch-none"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-        />
-
-        {/* Action Controls Bar */}
-        <div className="w-full bg-slate-50 border-t border-slate-200 px-6 py-3 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4 text-xs text-slate-600">
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block animate-pulse"></span>
-              Drag or tap the jockey along the 100 cm wire to find Null Balance (θ = 0°)
-            </span>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setJockeyPosCm(parseFloat(theoreticalBalanceLengthCm.toFixed(1)))}
-              className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 transition"
-            >
-              Auto-Align to Null Point
-            </button>
-
-            <button
-              onClick={addObservation}
-              className="px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 text-white active:scale-95 flex items-center gap-1.5 shadow-sm transition"
-            >
-              <Plus className="w-4 h-4" />
-              Record Reading
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Parameter Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        {/* Card 1: Known Resistance (R-Box) */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-2">
-              <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                Known Resistance (R)
-              </label>
-              <span className="text-sm font-bold font-mono text-sky-600">{knownR} Ω</span>
-            </div>
-
-            <div className="grid grid-cols-4 gap-1.5 mt-2">
-              {[1, 2, 5, 8, 10, 15, 20, 50].map(val => (
-                <button
-                  key={val}
-                  onClick={() => setKnownR(val)}
-                  className={`py-1 rounded-lg text-xs font-bold transition ${
-                    knownR === val
-                      ? 'bg-sky-500 text-white shadow-sm'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {val}Ω
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Left Gap:</span>
-            <span className="font-semibold text-slate-800">{isInterchanged ? 'Unknown (X)' : `R-Box (${knownR}Ω)`}</span>
-          </div>
-        </div>
-
-        {/* Card 2: Unknown Wire Coil Material */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider block mb-2">
-              Unknown Wire Sample
-            </label>
-            <select
-              value={selectedWireIdx}
-              onChange={e => setSelectedWireIdx(parseInt(e.target.value))}
-              className="w-full text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-500"
-            >
-              {WIRE_SPECS.map((spec, idx) => (
-                <option key={spec.name} value={idx}>
-                  {spec.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Wire Length L:</span>
-            <span className="font-mono font-bold text-slate-800">{activeWire.wireLengthM * 100} cm</span>
-          </div>
-        </div>
-
-        {/* Card 3: Jockey Position & Balancing Lengths */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-1">
-              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Balancing Length (l)</span>
-              <span className="text-sm font-mono font-bold text-sky-600">{clampedJockeyCm.toFixed(1)} cm</span>
-            </div>
-            <div className="text-[11px] text-slate-500">
-              (100 - l) = {(100 - clampedJockeyCm).toFixed(1)} cm
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Target Null l:</span>
-            <span className="font-mono font-semibold text-emerald-600">
-              {theoreticalBalanceLengthCm.toFixed(1)} cm
-            </span>
-          </div>
-        </div>
-
-        {/* Card 4: Live Calculated Unknown Resistance X & Resistivity */}
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-1">
-              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Calculated X</span>
-              <span className="text-sm font-mono font-bold text-indigo-600">{currentCalculatedX.toFixed(2)} Ω</span>
-            </div>
-            <div className="text-[10px] text-slate-500">
-              True X: ~{trueUnknownR.toFixed(2)} Ω
-            </div>
-          </div>
-
-          <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
-            <span className="text-slate-500">Resistivity ρ:</span>
-            <span className="font-mono font-bold text-slate-800 text-[11px]">
-              {calculatedResistivity.toExponential(2)} Ω·m
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Observation Table & Data Analysis */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-          <div>
-            <h3 className="text-base font-bold text-slate-900">Observation Table</h3>
-            <p className="text-xs text-slate-500">
-              Measurement of Unknown Resistance and Specific Resistance using Wheatstone Bridge condition
-            </p>
-          </div>
-
-          {observationTable.length > 0 && (
-            <button
-              onClick={() => setObservationTable([])}
-              className="text-xs text-rose-600 hover:text-rose-700 flex items-center gap-1 font-medium transition"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Clear Table
-            </button>
+          {kit.placed.bridge && <BridgeBoard />}
+          {kit.placed.rbox && (
+            <g>
+              <path d={`M${(leftIsR ? BOX.left.x : BOX.right.x) + 30} ${BOX.left.y + 64} V${STRIP_Y + 6} H${leftIsR ? GAP1[0] : GAP2[0]}`} fill="none" stroke="#B45309" strokeWidth={3} />
+              <path d={`M${(leftIsR ? BOX.left.x : BOX.right.x) + 220} ${BOX.left.y + 64} V${STRIP_Y + 6} H${leftIsR ? GAP1[1] : GAP2[1]}`} fill="none" stroke="#B45309" strokeWidth={3} />
+              <ResistanceBox x={leftIsR ? BOX.left.x : BOX.right.x} y={BOX.left.y} out={plugsOut}
+                onToggle={i => setPlugsOut(p => p.map((v, k) => (k === i ? !v : v)))} />
+            </g>
           )}
-        </div>
+          {kit.placed.xwire && (
+            <g>
+              <path d={`M${(leftIsR ? BOX.right.x : BOX.left.x) + 30} ${BOX.left.y + 54} V${STRIP_Y + 6} H${leftIsR ? GAP2[0] : GAP1[0]}`} fill="none" stroke="#78716C" strokeWidth={1.6} />
+              <path d={`M${(leftIsR ? BOX.right.x : BOX.left.x) + 220} ${BOX.left.y + 54} V${STRIP_Y + 6} H${leftIsR ? GAP2[1] : GAP1[1]}`} fill="none" stroke="#78716C" strokeWidth={1.6} />
+              <WireCoil x={leftIsR ? BOX.right.x : BOX.left.x} y={BOX.left.y} name={wire.name} />
+            </g>
+          )}
+          {kit.placed.galvo && <AnalogMeter x={GALVO.x} y={GALVO.y} symbol="G" value={defl} range={GALVO_DIVS} divisions={60} labelEvery={10} centreZero label="Galvanometer (div)" />}
+          {kit.placed.cell && <CellShape x={CELL.x} y={CELL.y} kind="leclanche" label={`E ≈ ${CELL_E} V`} />}
+          {kit.placed.key && <PlugKey x={KEY.x} y={KEY.y} closed={keyClosed} disabled={!ready} onToggle={() => setKeyClosed(k => !k)} />}
 
-        {observationTable.length === 0 ? (
-          <div className="text-center py-8 text-slate-400 text-xs bg-slate-50 rounded-lg border border-dashed border-slate-200">
-            No readings recorded yet. Slide jockey to null point and click &quot;Record Reading&quot;.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-700 font-semibold">
-                  <th className="py-2.5 px-3">#</th>
-                  <th className="py-2.5 px-3">Known R (Ω)</th>
-                  <th className="py-2.5 px-3">Balancing Length l (cm)</th>
-                  <th className="py-2.5 px-3">100 - l (cm)</th>
-                  <th className="py-2.5 px-3">Unknown X = R(100-l)/l (Ω)</th>
-                  <th className="py-2.5 px-3">Resistivity ρ (Ω·m)</th>
-                  <th className="py-2.5 px-3">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {observationTable.map(row => (
-                  <tr key={row.srNo} className="hover:bg-slate-50/80 transition">
-                    <td className="py-2.5 px-3 font-mono text-slate-500">{row.srNo}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-sky-600">{row.knownR}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-800">{row.balancingLengthCm.toFixed(1)}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-800">{row.hundredMinusLCm.toFixed(1)}</td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-indigo-600">{row.calculatedX.toFixed(2)}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-700">{row.calcRho.toExponential(3)}</td>
-                    <td className="py-2.5 px-3">
-                      <span
-                        className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                          row.status.includes('Null')
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : row.status.includes('Near')
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-slate-100 text-slate-600'
-                        }`}
-                      >
-                        {row.status}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+          {kit.placed.jockey && (
+            <g role="slider" tabIndex={0} aria-label="Jockey: drag to slide, click or Enter to tap, arrow keys move 1 mm"
+              aria-valuemin={0} aria-valuemax={100} aria-valuenow={jx} className="lab-draggable"
+              style={{ cursor: dragRef.current ? 'grabbing' : 'grab', touchAction: 'none', outline: 'none' }}
+              onPointerDown={onJDown} onPointerMove={onJMove} onPointerUp={onJUp} onPointerCancel={onJUp} onKeyDown={onJKey}>
+              <rect x={cmX(jx) - 14} y={WY - 40} width={28} height={44} fill="transparent" />
+              <JockeyShape x={cmX(jx)} y={WY} contact={contact} />
+            </g>
+          )}
 
-        {/* Theoretical Formula Reference */}
-        <div className="mt-5 p-4 rounded-xl bg-sky-50/70 border border-sky-100 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 text-xs text-sky-950">
-          <div>
-            <div className="font-bold text-sky-900 mb-0.5">Formulae & Principles:</div>
-            <ul className="list-disc list-inside text-sky-800 space-y-0.5">
-              <li><strong>Wheatstone Principle:</strong> When no current flows through galvanometer (&theta; = 0&deg;), P/Q = R/S &rArr; R/X = l / (100 - l).</li>
-              <li><strong>Unknown Resistance:</strong> X = R &middot; (100 - l) / l (&Omega;).</li>
-              <li><strong>Specific Resistance (Resistivity):</strong> &rho; = (X &middot; &pi; r&sup2;) / L (&Omega;&middot;m).</li>
-            </ul>
-          </div>
-          <div className="bg-white px-4 py-3 rounded-lg border border-sky-200 text-center shrink-0">
-            <div className="text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Wheatstone Condition</div>
-            <div className="font-mono font-bold text-sm text-sky-600 mt-0.5">X = R (100 - l) / l</div>
-          </div>
-        </div>
-      </div>
-    </div>
+          <WiringLayer svgRef={svgRef} terminals={terminals} wires={wiring.wires} onAdd={wiring.add} onRemove={wiring.removeAt}
+            disabled={!placed} onMessage={setMsg} />
+          <AssemblyLayer svgRef={svgRef} items={ITEMS} placed={kit.placed} onPlace={kit.place} onMessage={setMsg} shelf={SHELF} />
+        </svg>
+      }
+      side={
+        <>
+          {!ready && <SetupChecklist items={ITEMS} placed={kit.placed} extra={[{ label: 'Circuit wired correctly', done: circuit.ok && placed }]} />}
+          <Panel title="Jockey & scale" icon={<Ruler size={14} />}>
+            <ScaleMagnifier local={jx} caption={`Hand lens at the jockey`} contact={contact} />
+            <div className="grid grid-cols-3 gap-2 mt-3">
+              <LabButton onClick={() => nudge(-0.1)} disabled={!kit.placed.jockey} aria-label="Move jockey 1 mm left">◀ 1 mm</LabButton>
+              <LabButton variant="primary" onClick={doTap} disabled={!kit.placed.jockey}>Tap</LabButton>
+              <LabButton onClick={() => nudge(0.1)} disabled={!kit.placed.jockey} aria-label="Move jockey 1 mm right">1 mm ▶</LabButton>
+            </div>
+          </Panel>
+          <Panel title="Record null point" icon={<Gauge size={14} />}>
+            <ReadoutGrid>
+              <Readout label="R (plugs out)" value={R} unit="Ω" />
+              <Readout label="R is in" value={leftIsR ? 'Left gap' : 'Right gap'} />
+            </ReadoutGrid>
+            <div className="mt-3"><ReadingField label="Balancing length l from A (read the scale)" value={lInput} onChange={setLInput} unit="cm" disabled={!ready} /></div>
+            <div className="grid grid-cols-2 gap-2 mt-3">
+              <LabButton variant="primary" onClick={record} disabled={!ready}>Record</LabButton>
+              <LabButton onClick={() => { setSide(s => (s === 'normal' ? 'swapped' : 'normal')); press(false); setMsg('R and X interchanged: R is now in the other gap. Find the null point again.'); }} disabled={!ready}>Interchange R ↔ X</LabButton>
+            </div>
+          </Panel>
+          <Panel title="Wire under test" icon={<Cable size={14} />}>
+            <select value={wireId} onChange={e => { setWireId(e.target.value); setReadings([]); }} className="w-full rounded-xl px-3 py-2 text-sm border" style={{ borderColor: LAB_COLORS.line }} aria-label="Choose wire">
+              {WIRES.map(w => <option key={w.id} value={w.id}>{w.name} — d = {w.dMm.toFixed(2)} mm, L = {w.lenCm} cm</option>)}
+            </select>
+            <p className="text-xs mt-2" style={{ color: LAB_COLORS.muted }}>Diameter measured with a screw gauge; length with a metre scale.</p>
+          </Panel>
+          {msg && <p className="text-sm px-1" style={{ color: LAB_COLORS.muted }} role="status">{msg}</p>}
+        </>
+      }
+      bottom={
+        <>
+          {showResult && (
+            <ResultBanner title={`X = ${Xmean.toFixed(3)} Ω · ρ = ${(rhoExp * 1e7).toFixed(2)} × 10⁻⁷ Ω m`}>
+              <p>Mean X with R in the left gap = {xN.toFixed(3)} Ω; after interchanging = {xS.toFixed(3)} Ω. Their average cancels the end error of the bridge.</p>
+              <p>ρ = Xπd²/4L with d = {wire.dMm.toFixed(2)} mm, L = {(wire.lenCm / 100).toFixed(2)} m. Standard value for {wire.name}: {(wire.rho * 1e7).toFixed(1)} × 10⁻⁷ Ω m → error {errPct.toFixed(1)} %.</p>
+            </ResultBanner>
+          )}
+          <ObservationTable
+            columns={['S.No.', 'Position of R', 'R (Ω)', 'l (cm)', '100 − l (cm)', 'X (Ω)']}
+            rows={readings.map((r, i) => [i + 1, r.side === 'normal' ? 'Left gap' : 'Right gap', r.R, r.l.toFixed(1), (100 - r.l).toFixed(1), r.X.toFixed(3)])}
+            onClear={() => setReadings([])}
+            emptyText={`Find the null point and record ${TARGET_EACH} readings with R in each gap.`}
+          />
+        </>
+      }
+    />
   );
 };
 

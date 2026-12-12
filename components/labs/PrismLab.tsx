@@ -1,585 +1,401 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { RotateCcw, Plus, Trash2, Sparkles } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Eye, LineChart, Ruler } from 'lucide-react';
+import {
+  LabShell, Panel, LabButton, ObservationTable, ResultBanner, ReadoutGrid, Readout, LAB_COLORS,
+  LabDefs, useSvgPoint, AssemblyLayer, useAssembly, SetupChecklist, LabWall, LabTable,
+  type Pt, type ShelfItem,
+} from '../labkit';
+import {
+  A_DEG, N_GLASS, SPECTRUM, W, H, BOARD, PA, PB, PC, P_IN, N1o, N2o, INC_LEN,
+  add, sub, mul, dot, norm, clamp, angleBetween, angleFrom, incidentDir, trace, lineMeet, perpDist,
+  beyondAC, beforeAB, quadFit, prismIndex, trueDm, type Reading,
+} from './physics/prismOptics';
+import { MapPin, Protractor, AngleStrip, SightView, DeviationGraph, PrismIcons } from './physics/prismParts';
 
-// VIBGYOR wavelength colors for dispersion
-const SPECTRUM = [
-  { name: 'Violet', color: '#7C3AED', n: 1.532 },
-  { name: 'Indigo', color: '#4F46E5', n: 1.528 },
-  { name: 'Blue',   color: '#2563EB', n: 1.524 },
-  { name: 'Green',  color: '#16A34A', n: 1.519 },
-  { name: 'Yellow', color: '#EAB308', n: 1.517 },
-  { name: 'Orange', color: '#EA580C', n: 1.514 },
-  { name: 'Red',    color: '#DC2626', n: 1.512 },
+/* ── Experiment rules ─────────────────────────────────────────────────────── */
+
+const MIN_READINGS = 5;
+const ALIGN_TOL = 1.0;      // board units: a pin hides the images when within this of the true ray
+const MIN_PIN_GAP = 60;     // pins closer than this make the drawn line unreliable
+const READ_TOL = 0.5;       // degrees: protractor read to the nearest half degree
+const PHYS = LAB_COLORS.blue;
+const STEPS = ['Set up apparatus', 'Set angle i', 'Stick P₁, P₂', 'Align P₃, P₄', 'Read e and δ', `${MIN_READINGS}+ readings`, 'Dₘ and n'];
+const SHELF = { x: 16, y: 470, w: 828, h: 84 };
+const CUSHION = { x: 46, y: 372, w: 130, h: 50 };
+
+type Phase = 'incident' | 'pinsIn' | 'look' | 'read';
+type PinId = 'p1' | 'p2' | 'p3' | 'p4';
+type Pins = Record<PinId, Pt | null>;
+const NO_PINS: Pins = { p1: null, p2: null, p3: null, p4: null };
+const HOME: Record<PinId, Pt> = { p1: { x: 70, y: 406 }, p2: { x: 98, y: 406 }, p3: { x: 126, y: 406 }, p4: { x: 154, y: 406 } };
+const PIN_NAME: Record<PinId, string> = { p1: 'P₁', p2: 'P₂', p3: 'P₃', p4: 'P₄' };
+
+const ITEMS: ShelfItem[] = [
+  { id: 'board', name: 'Drawing board + sheet', icon: PrismIcons.board, slot: BOARD,
+    hint: 'The drawing board with the white sheet goes flat on the table.' },
+  { id: 'prism', name: 'Glass prism', icon: PrismIcons.prism, requires: ['board'], slot: { x: PB.x - 10, y: PA.y - 10, w: PC.x - PB.x + 20, h: PB.y - PA.y + 20 },
+    hint: 'Stand the prism on its refracting face exactly over the triangle traced on the sheet.' },
+  { id: 'pins', name: 'Pins (cushion)', icon: PrismIcons.pins, requires: ['board'], slot: CUSHION,
+    hint: 'Keep the pin cushion in the corner of the board, away from the light path.' },
+  { id: 'protractor', name: 'Protractor', icon: PrismIcons.protractor, requires: ['prism'], slot: { x: 620, y: 40, w: 180, h: 80 },
+    hint: 'Keep the protractor at the top-right corner of the board; you will lay it on each normal.' },
 ];
+const ITEM_IDS = ITEMS.map(i => i.id);
 
-interface ReadingRow {
-  srNo: number;
-  i: number;
-  r1: number;
-  r2: number;
-  e: number;
-  delta: number;
-}
+const line = (a: Pt, b: Pt, props: React.SVGProps<SVGLineElement>) => <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} {...props} />;
+const inBoard = (p: Pt) => p.x > BOARD.x + 8 && p.x < BOARD.x + BOARD.w - 8 && p.y > BOARD.y + 8 && p.y < BOARD.y + BOARD.h - 8;
 
-export default function PrismLab() {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const animRef = useRef<number>(0);
+const NumField: React.FC<{ label: string; value: string; onChange: (v: string) => void }> = ({ label, value, onChange }) => (
+  <label className="flex flex-col gap-1 text-xs font-medium" style={{ color: LAB_COLORS.muted }}>
+    {label}
+    <input type="number" inputMode="decimal" step="0.5" value={value} onChange={e => onChange(e.target.value)}
+      className="w-full rounded-xl px-3 py-2 text-sm border tabular-nums"
+      style={{ borderColor: LAB_COLORS.line, color: LAB_COLORS.navy, fontFamily: 'var(--font-mono)' }} />
+  </label>
+);
 
-  const A = 60; // Prism angle in degrees
-  const N_GLASS = 1.52; // Refractive index (crown glass)
+/* ── Lab ──────────────────────────────────────────────────────────────────── */
 
-  const simState = useRef({
-    incidentAngle: 45, // degrees
-    showDispersion: false,
-    isDraggingRay: false,
-    dragStartY: 0,
-    time: 0,
-  });
+const PrismLab: React.FC = () => {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const toSvg = useSvgPoint(svgRef);
+  const kit = useAssembly(ITEM_IDS);
+  const ready = kit.done;
+  const [i, setI] = useState(40);
+  const [phase, setPhase] = useState<Phase>('incident');
+  const [pins, setPins] = useState<Pins>(NO_PINS);
+  const [white, setWhite] = useState(false);
+  const [readings, setReadings] = useState<Reading[]>([]);
+  const [eText, setEText] = useState('');
+  const [dText, setDText] = useState('');
+  const [msg, setMsg] = useState('');
+  const [aiming, setAiming] = useState(false);
 
-  const [uiState, setUiState] = useState({
-    incidentAngle: 45,
-    r1: 0, r2: 0, e: 0, delta: 0,
-    isTIR: false,
-    minDeviation: 0,
-    showDispersion: false,
-  });
+  const dIn = incidentDir(i);
+  const uOut = mul(dIn, -1);                       // from P_IN back towards the source
+  const tr = trace(i, N_GLASS);
+  const tir = !tr || !tr.out;
 
-  const [readings, setReadings] = useState<ReadingRow[]>([]);
-  const [activeTab, setActiveTab] = useState<'graph' | 'table' | 'theory'>('graph');
+  /* Offsets of P3/P4 from the true emergent ray, as seen through face AC */
+  const off = (p: Pt | null) => (p && tr?.out ? perpDist(p, tr.E, tr.out) : null);
+  const o3 = off(pins.p3), o4 = off(pins.p4);
+  const gap34 = pins.p3 && pins.p4 ? Math.hypot(pins.p3.x - pins.p4.x, pins.p3.y - pins.p4.y) : 0;
+  const aligned = o3 !== null && o4 !== null && Math.abs(o3) <= ALIGN_TOL && Math.abs(o4) <= ALIGN_TOL;
 
-  const computeRefraction = useCallback((i_deg: number, n: number = N_GLASS) => {
-    const i_rad = (i_deg * Math.PI) / 180;
-    const sinR1 = Math.sin(i_rad) / n;
-    if (Math.abs(sinR1) > 1) return { r1: 0, r2: 0, e: 0, delta: 0, isTIR: true };
-    const r1 = Math.asin(sinR1) * (180 / Math.PI);
-    const r2 = A - r1;
-    const sinE = n * Math.sin((r2 * Math.PI) / 180);
-    if (sinE > 1) return { r1, r2, e: 0, delta: 0, isTIR: true };
-    const e = Math.asin(sinE) * (180 / Math.PI);
-    const delta = i_deg + e - A;
-    return { r1, r2, e, delta, isTIR: false };
-  }, []);
+  /* The emergent line the student actually drew through P3 and P4 */
+  const student = (() => {
+    if (phase !== 'read' || !pins.p3 || !pins.p4 || !tr?.out) return null;
+    let v = norm(sub(pins.p4, pins.p3));
+    if (dot(v, tr.out) < 0) v = mul(v, -1);
+    const Es = lineMeet(pins.p3, v, PA, sub(PC, PA)) ?? tr.E;
+    const O = lineMeet(P_IN, dIn, Es, v);
+    return { v, Es, O, e: angleBetween(v, N2o), d: angleBetween(dIn, v) };
+  })();
 
-  const syncUI = useCallback(() => {
-    const s = simState.current;
-    const { r1, r2, e, delta, isTIR } = computeRefraction(s.incidentAngle);
-    const Dm = 2 * Math.asin(N_GLASS * Math.sin((A / 2) * (Math.PI / 180))) * (180 / Math.PI) - A;
-    setUiState({
-      incidentAngle: s.incidentAngle,
-      r1: Number(r1.toFixed(1)), r2: Number(r2.toFixed(1)),
-      e: Number(e.toFixed(1)), delta: Number(delta.toFixed(1)),
-      isTIR, minDeviation: Number(Dm.toFixed(1)),
-      showDispersion: s.showDispersion,
-    });
-  }, [computeRefraction]);
+  /* ── Actions ── */
+  const aimAt = (p: Pt) => setI(clamp(Math.round(angleFrom(N1o, sub(p, P_IN), true)), 20, 85));
+  const drawIncident = () => {
+    if (tir) { setMsg(`At i = ${i}° the light is totally internally reflected at face AC — nothing emerges. Use a larger angle of incidence.`); return; }
+    if (readings.some(r => r.i === i)) { setMsg(`You already have a reading at i = ${i}°. Choose another angle.`); return; }
+    setPhase('pinsIn');
+    setMsg('Incident ray drawn. Push pins P₁ and P₂ into this pencil line, well apart (≥ 6 cm).');
+  };
 
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const s = simState.current;
-    const W = canvas.width;
-    const H = canvas.height;
-    s.time += 0.04;
-
-    // Background
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, W, H);
-
-    // Dot grid
-    ctx.fillStyle = 'rgba(0,0,0,0.04)';
-    for (let x = 15; x < W; x += 22) {
-      for (let y = 15; y < H; y += 22) {
-        ctx.beginPath(); ctx.arc(x, y, 1.2, 0, Math.PI * 2); ctx.fill();
+  const dropPin = (id: PinId, p: Pt) => {
+    const back = (m: string) => { setPins(s => ({ ...s, [id]: null })); setMsg(m); };
+    if (id === 'p1' || id === 'p2') {
+      if (phase !== 'pinsIn') { setMsg('P₁ and P₂ are fixed for this angle. Use “New sheet” to start a new angle.'); return; }
+      const t = dot(sub(p, P_IN), uOut);
+      if (Math.abs(perpDist(p, P_IN, uOut)) > 10 || t < 28 || t > INC_LEN + 12 || !beforeAB(p)) {
+        back(`${PIN_NAME[id]} must be pushed into the pencil line of the incident ray, outside the prism.`);
+        return;
       }
+      const next = { ...pins, [id]: add(P_IN, mul(uOut, t)) };
+      setPins(next);
+      if (next.p1 && next.p2) {
+        const gap = Math.abs(dot(sub(next.p1, next.p2), uOut));
+        if (gap < MIN_PIN_GAP) { setMsg('P₁ and P₂ are too close — a short base makes the line direction uncertain. Move one further out.'); return; }
+        setPhase('look');
+        setMsg('Now look through face AC (sight view). Push P₃ and then P₄ into the sheet so that both hide the images of P₁ and P₂.');
+      } else setMsg(`${PIN_NAME[id]} fixed on the incident line.`);
+      return;
     }
+    if (phase !== 'look') { setMsg(phase === 'read' ? 'The emergent ray is already drawn.' : 'First fix P₁ and P₂ on the incident ray.'); return; }
+    if (!inBoard(p) || !beyondAC(p)) { back(`${PIN_NAME[id]} goes on the far side of face AC, where you look through the prism.`); return; }
+    setPins(s => ({ ...s, [id]: p }));
+    setMsg('');
+  };
 
-    // Bench shadow
-    const bSh = ctx.createLinearGradient(0, H - 40, 0, H);
-    bSh.addColorStop(0, 'rgba(0,0,0,0)');
-    bSh.addColorStop(1, 'rgba(0,0,0,0.03)');
-    ctx.fillStyle = bSh;
-    ctx.fillRect(0, H - 40, W, 40);
+  const nudge = (id: 'p3' | 'p4', dir: 1 | -1, big: boolean) => {
+    const p = pins[id];
+    if (!p || !tr?.out || phase !== 'look') return;
+    const perp = { x: -tr.out.y, y: tr.out.x };
+    setPins(s => ({ ...s, [id]: add(p, mul(perp, dir * (big ? 1 : 0.25))) }));
+  };
 
-    // ── Prism Geometry ──
-    const cx = W / 2;
-    const cy = H / 2 + 20;
-    const side = 200; // pixels per prism side
-    const h = side * Math.sqrt(3) / 2;
+  const drawEmergent = () => {
+    if (!aligned) { setMsg('Not yet: in the sight view both P₃ and P₄ must sit exactly in line with the images of P₁ and P₂.'); return; }
+    if (gap34 < MIN_PIN_GAP) { setMsg('P₃ and P₄ are aligned but too close together. Move P₄ further from the prism and re-align.'); return; }
+    setPhase('read');
+    setEText(''); setDText('');
+    setMsg('Emergent ray drawn through P₃P₄. Lay the protractor on the normal at E to read e, and at O (where the incident ray, produced, meets it) to read δ.');
+  };
 
-    // Vertices: apex at top, base at bottom
-    const apex = { x: cx, y: cy - h / 2 };
-    const bLeft = { x: cx - side / 2, y: cy + h / 2 };
-    const bRight = { x: cx + side / 2, y: cy + h / 2 };
+  const record = () => {
+    if (!student) return;
+    const e = Number(eText), d = Number(dText);
+    if (!eText || !Number.isFinite(e)) { setMsg('Enter the angle of emergence e read from the magnified protractor.'); return; }
+    if (!dText || !Number.isFinite(d)) { setMsg('Enter the angle of deviation δ read from the magnified protractor.'); return; }
+    if (Math.abs(e - student.e) > READ_TOL) { setMsg('Check e again: read where the pencil line crosses the rim, to the nearest half degree.'); return; }
+    if (Math.abs(d - student.d) > READ_TOL) { setMsg('Check δ again: it is the angle between the produced incident ray and the emergent ray.'); return; }
+    const row = { i, e: Math.round(e * 2) / 2, d: Math.round(d * 2) / 2 };
+    setReadings(r => [...r, row].sort((a, b) => a.i - b.i));
+    const check = row.i + row.e - A_DEG;
+    setMsg(`Recorded i = ${row.i}°, e = ${row.e}°, δ = ${row.d}°. Check: i + e − A = ${check.toFixed(1)}° ${Math.abs(check - row.d) <= 1 ? '≈ δ ✓' : '— differs from δ, re-check your pins'}. Take a new sheet for the next angle.`);
+    newSheet(false);
+  };
 
-    // ── Glass Prism Body ──
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.18)';
-    ctx.shadowBlur = 20;
-    ctx.shadowOffsetY = 12;
+  const newSheet = (clearMsg = true) => {
+    setPhase('incident'); setPins(NO_PINS); setEText(''); setDText('');
+    if (clearMsg) setMsg('');
+  };
+  const reset = () => { newSheet(); setI(40); setReadings([]); setWhite(false); kit.reset(); };
 
-    // Glass fill gradient
-    const glassGrad = ctx.createLinearGradient(bLeft.x, bLeft.y, bRight.x, apex.y);
-    glassGrad.addColorStop(0, 'rgba(186,230,253,0.35)');
-    glassGrad.addColorStop(0.3, 'rgba(125,211,252,0.2)');
-    glassGrad.addColorStop(0.6, 'rgba(56,189,248,0.12)');
-    glassGrad.addColorStop(1, 'rgba(186,230,253,0.3)');
+  /* ── Results ── */
+  const q = quadFit(readings);
+  const vertexI = q && q.c > 0 ? -q.b / (2 * q.c) : null;
+  const minRead = readings.length ? readings.reduce((m, r) => (r.d < m.d ? r : m)) : null;
+  const useFit = !!q && vertexI !== null && readings.length >= 4 && vertexI > readings[0].i && vertexI < readings[readings.length - 1].i;
+  const Dm = useFit && q && vertexI !== null ? q.a + q.b * vertexI + q.c * vertexI * vertexI : minRead?.d ?? 0;
+  const nCalc = prismIndex(Dm);
+  const done = readings.length >= MIN_READINGS;
+  const bracketed = !!minRead && readings[0].d > minRead.d && readings[readings.length - 1].d > minRead.d;
 
-    ctx.beginPath();
-    ctx.moveTo(apex.x, apex.y);
-    ctx.lineTo(bLeft.x, bLeft.y);
-    ctx.lineTo(bRight.x, bRight.y);
-    ctx.closePath();
-    ctx.fillStyle = glassGrad;
-    ctx.fill();
-
-    // Glass edges
-    ctx.strokeStyle = '#0EA5E9';
-    ctx.lineWidth = 2.5;
-    ctx.shadowColor = 'rgba(14,165,233,0.4)';
-    ctx.shadowBlur = 10;
-    ctx.stroke();
-
-    // Left edge highlight
-    ctx.strokeStyle = 'rgba(255,255,255,0.6)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(apex.x + 3, apex.y + 4);
-    ctx.lineTo(bLeft.x + 3, bLeft.y - 2);
-    ctx.stroke();
-
-    // Prism angle label
-    ctx.fillStyle = '#0F172A';
-    ctx.font = 'bold 12px "Plus Jakarta Sans", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.shadowBlur = 0;
-    ctx.fillText(`A = ${A}°`, apex.x, apex.y - 12);
-
-    // Refractive index label
-    ctx.fillStyle = '#64748B';
-    ctx.font = '10px "JetBrains Mono", monospace';
-    ctx.fillText(`n = ${N_GLASS}`, cx, cy + 10);
-    ctx.restore();
-
-    // ── Refraction Computation ──
-    const i_deg = s.incidentAngle;
-    const { r1, r2, e, delta, isTIR } = computeRefraction(i_deg);
-
-    // Left face (apex→bLeft): face normal points inward-left
-    // The left face goes from apex to bLeft
-    const leftFaceAngle = Math.atan2(bLeft.y - apex.y, bLeft.x - apex.x); // angle of left face edge
-    const leftNormalAngle = leftFaceAngle + Math.PI / 2; // outward normal to left face
-
-    // Hit point on left face (midway)
-    const hitFrac = 0.5;
-    const hitX = apex.x + hitFrac * (bLeft.x - apex.x);
-    const hitY = apex.y + hitFrac * (bLeft.y - apex.y);
-
-    // Normal line at hit point (dashed, outward)
-    ctx.save();
-    ctx.strokeStyle = '#64748B';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    const nLen = 80;
-    ctx.moveTo(hitX - Math.cos(leftNormalAngle) * nLen, hitY - Math.sin(leftNormalAngle) * nLen);
-    ctx.lineTo(hitX + Math.cos(leftNormalAngle) * nLen, hitY + Math.sin(leftNormalAngle) * nLen);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Normal label
-    ctx.fillStyle = '#64748B';
-    ctx.font = '9px "Plus Jakarta Sans", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('N₁', hitX - Math.cos(leftNormalAngle) * (nLen + 10), hitY - Math.sin(leftNormalAngle) * (nLen + 10));
-    ctx.restore();
-
-    // ── Incident Ray ──
-    const incidentRayAngle = leftNormalAngle + (i_deg * Math.PI) / 180;
-    const rayLen = 250;
-
-    ctx.save();
-    ctx.strokeStyle = '#F59E0B'; // amber incident ray
-    ctx.lineWidth = 3;
-    ctx.shadowColor = '#F59E0B';
-    ctx.shadowBlur = 6;
-    ctx.beginPath();
-    ctx.moveTo(hitX - Math.cos(incidentRayAngle) * rayLen, hitY - Math.sin(incidentRayAngle) * rayLen);
-    ctx.lineTo(hitX, hitY);
-    ctx.stroke();
-
-    // Angle of incidence arc
-    ctx.strokeStyle = '#F59E0B';
-    ctx.lineWidth = 1.5;
-    ctx.shadowBlur = 0;
-    const arcR = 30;
-    const normStartAngle = leftNormalAngle + Math.PI; // inward normal direction
-    ctx.beginPath();
-    ctx.arc(hitX, hitY, arcR, normStartAngle, incidentRayAngle, i_deg < 0);
-    ctx.stroke();
-
-    ctx.fillStyle = '#B45309';
-    ctx.font = 'bold 10px "JetBrains Mono", monospace';
-    ctx.textAlign = 'center';
-    const iLabelAngle = (normStartAngle + incidentRayAngle) / 2;
-    ctx.fillText(`i=${i_deg}°`, hitX - Math.cos(iLabelAngle) * (arcR + 16), hitY - Math.sin(iLabelAngle) * (arcR + 16));
-    ctx.restore();
-
-    if (!isTIR) {
-      // ── Refracted Ray Inside Prism ──
-      const refractedAngleInside = leftNormalAngle + Math.PI - (r1 * Math.PI) / 180;
-
-      // Find hit on right face (apex→bRight)
-      const rightFaceAngle = Math.atan2(bRight.y - apex.y, bRight.x - apex.x);
-      const rightNormalAngle = rightFaceAngle - Math.PI / 2;
-
-      // Compute where refracted ray hits right face
-      // Parametric intersection
-      const dx = Math.cos(refractedAngleInside);
-      const dy = Math.sin(refractedAngleInside);
-
-      // Right face line: apex to bRight
-      const rx1 = apex.x, ry1 = apex.y, rx2 = bRight.x, ry2 = bRight.y;
-      const denom = dx * (ry2 - ry1) - dy * (rx2 - rx1);
-      let hitX2 = hitX, hitY2 = hitY;
-      if (Math.abs(denom) > 0.001) {
-        const t = ((rx1 - hitX) * (ry2 - ry1) - (ry1 - hitY) * (rx2 - rx1)) / denom;
-        hitX2 = hitX + t * dx;
-        hitY2 = hitY + t * dy;
-      }
-
-      // Draw dispersion or single color
-      const colors = s.showDispersion ? SPECTRUM : [{ name: 'White', color: '#F59E0B', n: N_GLASS }];
-
-      colors.forEach((spec, ci) => {
-        let refAngle: number;
-        let emergAngle: number;
-        let devAngle: number;
-
-        if (s.showDispersion) {
-          const res = computeRefraction(i_deg, spec.n);
-          if (res.isTIR) return;
-          const rInside = leftNormalAngle + Math.PI - (res.r1 * Math.PI) / 180;
-          refAngle = rInside;
-          emergAngle = rightNormalAngle - (res.e * Math.PI) / 180;
-          devAngle = res.delta;
-        } else {
-          refAngle = refractedAngleInside;
-          emergAngle = rightNormalAngle - (e * Math.PI) / 180;
-          devAngle = delta;
-        }
-
-        // Recompute hit on right face per color
-        const cdx = Math.cos(refAngle);
-        const cdy = Math.sin(refAngle);
-        const cd = cdx * (ry2 - ry1) - cdy * (rx2 - rx1);
-        let hx2 = hitX, hy2 = hitY;
-        if (Math.abs(cd) > 0.001) {
-          const ct = ((rx1 - hitX) * (ry2 - ry1) - (ry1 - hitY) * (rx2 - rx1)) / cd;
-          hx2 = hitX + ct * cdx;
-          hy2 = hitY + ct * cdy;
-        }
-
-        ctx.save();
-        // Internal refracted ray
-        ctx.strokeStyle = spec.color;
-        ctx.lineWidth = s.showDispersion ? 2 : 3;
-        ctx.globalAlpha = s.showDispersion ? 0.7 : 1;
-        ctx.beginPath();
-        ctx.moveTo(hitX, hitY);
-        ctx.lineTo(hx2, hy2);
-        ctx.stroke();
-
-        // Emergent ray
-        ctx.lineWidth = s.showDispersion ? 2.5 : 3;
-        ctx.globalAlpha = 1;
-        ctx.shadowColor = spec.color;
-        ctx.shadowBlur = s.showDispersion ? 4 : 6;
-        ctx.beginPath();
-        ctx.moveTo(hx2, hy2);
-        ctx.lineTo(hx2 + Math.cos(emergAngle) * 280, hy2 + Math.sin(emergAngle) * 280);
-        ctx.stroke();
-
-        // Color label for dispersion
-        if (s.showDispersion) {
-          const lx = hx2 + Math.cos(emergAngle) * 220;
-          const ly = hy2 + Math.sin(emergAngle) * 220;
-          ctx.fillStyle = spec.color;
-          ctx.font = 'bold 9px "Plus Jakarta Sans", sans-serif';
-          ctx.textAlign = 'left';
-          ctx.fillText(spec.name, lx + 4, ly + 3);
-        }
-        ctx.restore();
-      });
-
-      // Normal at right face
-      ctx.save();
-      ctx.strokeStyle = '#64748B';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(hitX2 - Math.cos(rightNormalAngle) * nLen, hitY2 - Math.sin(rightNormalAngle) * nLen);
-      ctx.lineTo(hitX2 + Math.cos(rightNormalAngle) * nLen, hitY2 + Math.sin(rightNormalAngle) * nLen);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      ctx.fillStyle = '#64748B';
-      ctx.font = '9px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('N₂', hitX2 + Math.cos(rightNormalAngle) * (nLen + 10), hitY2 + Math.sin(rightNormalAngle) * (nLen + 10));
-      ctx.restore();
-
-      // Deviation angle visual
-      if (!s.showDispersion) {
-        ctx.save();
-        // Extend incident ray forward (undeviated)
-        ctx.strokeStyle = 'rgba(245,158,11,0.3)';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath();
-        ctx.moveTo(hitX, hitY);
-        ctx.lineTo(hitX + Math.cos(incidentRayAngle) * 350, hitY + Math.sin(incidentRayAngle) * 350);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // δ label
-        ctx.fillStyle = '#DC2626';
-        ctx.font = 'bold 11px "JetBrains Mono", monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText(`δ = ${delta.toFixed(1)}°`, hitX2 + 40, hitY2 - 20);
-        ctx.restore();
-      }
-    } else {
-      // TIR Warning
-      ctx.save();
-      ctx.fillStyle = '#FEF3C7';
-      ctx.strokeStyle = '#F59E0B';
-      ctx.lineWidth = 1.5;
-      ctx.shadowColor = 'rgba(245,158,11,0.3)';
-      ctx.shadowBlur = 10;
-      ctx.beginPath();
-      ctx.roundRect(W / 2 - 180, 30, 360, 36, 18);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#B45309';
-      ctx.font = 'bold 12px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('⚠️ Total Internal Reflection — No Emergent Ray', W / 2, 52);
-      ctx.restore();
+  const step = !ready ? 0 : done ? 6 : phase === 'incident' ? (readings.length ? 5 : 1) : phase === 'pinsIn' ? 2 : phase === 'look' ? 3 : 4;
+  const hint = (() => {
+    if (!ready) return `Set up: drag the drawing board, prism, pin cushion and protractor from the shelf onto their outlines (${kit.count}/${kit.total}).`;
+    if (phase === 'incident') {
+      if (done && !bracketed) return 'Your smallest δ is at the end of your range — take angles on both sides of the minimum so the curve turns up again.';
+      if (done) return 'Enough readings. Dₘ is the bottom of the i–δ curve; the refractive index is worked out below.';
+      return 'The protractor sits on the normal at face AB. Drag the end of the pencil ray around it to choose the angle of incidence (read i on the magnified rim, arrow keys ±1°), then press “Draw incident ray”. Spread angles from about 30° to 70°.';
     }
+    if (phase === 'pinsIn') return 'Drag pins from the red cushion and push them into the incident pencil line (P₁ far, P₂ nearer the prism).';
+    if (phase === 'look') {
+      if (aligned && gap34 >= MIN_PIN_GAP) return 'P₃ and P₄ both hide the images — press “Draw emergent ray”.';
+      return 'Looking through face AC: move P₃ and P₄ (drag, or fine-move with the arrow buttons) until they stand exactly behind the images of P₁ and P₂ in the sight view.';
+    }
+    return 'Read e (between the emergent ray and the normal at E) and δ (at O) from the magnified protractor rims to the nearest 0.5°, type them and record.';
+  })();
 
-    // ── Light source indicator (left side) ──
-    ctx.save();
-    const srcX = hitX - Math.cos(incidentRayAngle) * rayLen;
-    const srcY = hitY - Math.sin(incidentRayAngle) * rayLen;
-    ctx.shadowColor = '#F59E0B';
-    ctx.shadowBlur = 14;
-    ctx.fillStyle = '#FEF08A';
-    ctx.beginPath();
-    ctx.arc(srcX, srcY, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#F59E0B';
-    ctx.beginPath();
-    ctx.arc(srcX, srcY, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = '#0F172A';
-    ctx.font = '9px "Plus Jakarta Sans", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Light Source', srcX, srcY + 20);
-    ctx.restore();
-  }, [computeRefraction]);
-
-  useEffect(() => {
-    let running = true;
-    const loop = () => { if (!running) return; draw(); animRef.current = requestAnimationFrame(loop); };
-    animRef.current = requestAnimationFrame(loop);
-    return () => { running = false; cancelAnimationFrame(animRef.current); };
-  }, [draw]);
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const y = (e.clientY - rect.top) * (canvas.height / rect.height);
-    simState.current.isDraggingRay = true;
-    simState.current.dragStartY = y;
-    canvas.setPointerCapture(e.pointerId);
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const s = simState.current;
-    if (!s.isDraggingRay) { canvas.style.cursor = 'ns-resize'; return; }
-    const rect = canvas.getBoundingClientRect();
-    const y = (e.clientY - rect.top) * (canvas.height / rect.height);
-    const dy = y - s.dragStartY;
-    s.incidentAngle = Math.max(20, Math.min(80, s.incidentAngle + dy * 0.15));
-    s.dragStartY = y;
-    syncUI();
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    simState.current.isDraggingRay = false;
-    const canvas = canvasRef.current;
-    if (canvas && canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
-  };
-
-  const addReading = () => {
-    const { r1, r2, e, delta, isTIR } = computeRefraction(uiState.incidentAngle);
-    if (isTIR || readings.length >= 8) return;
-    setReadings(prev => [...prev, { srNo: prev.length + 1, i: uiState.incidentAngle, r1: Number(r1.toFixed(1)), r2: Number(r2.toFixed(1)), e: Number(e.toFixed(1)), delta: Number(delta.toFixed(1)) }]);
-  };
+  const handle = add(P_IN, mul(uOut, INC_LEN));
 
   return (
-    <div className="w-full h-full min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col p-4 md:p-6 select-none font-sans">
-      <div className="flex flex-wrap justify-between items-center gap-4 mb-4 px-5 py-3.5 bg-[#111827] border border-sky-500/20 rounded-2xl shadow-xl shadow-sky-950/20">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-500 to-sky-400 flex items-center justify-center text-slate-950 font-bold text-lg shadow-md shadow-sky-500/30">🔺</div>
-          <div>
-            <h1 className="text-xl font-bold bg-gradient-to-r from-indigo-400 via-sky-300 to-cyan-400 bg-clip-text text-transparent">Glass Prism — Refraction & Minimum Deviation</h1>
-            <p className="text-xs text-slate-400">Karnataka PUC Physics Practicals • Snell's Law & Dispersion (A = 60°, n = 1.52)</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-3 flex-wrap">
-          <div className="px-3.5 py-1.5 bg-slate-900/90 rounded-xl border border-slate-700/60 flex items-center gap-2 text-xs">
-            <span className="text-slate-400">Deviation:</span>
-            <span className={`font-mono font-bold ${uiState.isTIR ? 'text-amber-400' : 'text-emerald-400'}`}>{uiState.isTIR ? 'TIR' : `${uiState.delta.toFixed(1)}°`}</span>
-          </div>
-          <div className="px-3.5 py-1.5 bg-sky-950/40 rounded-xl border border-sky-500/40 flex items-center gap-2 text-xs">
-            <span className="text-sky-300 font-medium">D_min:</span>
-            <span className="text-cyan-300 font-mono font-bold text-sm">{uiState.minDeviation.toFixed(1)}°</span>
-          </div>
-        </div>
-      </div>
+    <LabShell
+      title="Glass Prism — Angle of Minimum Deviation"
+      subtitle="Trace rays through an equilateral prism with pins exactly as on the practical sheet: fix the incident ray, align the emergent pins by eye, read e and δ with the protractor, plot i–δ and find n."
+      accent={PHYS}
+      steps={STEPS}
+      currentStep={step}
+      hint={hint}
+      onReset={reset}
+      bench={
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} className="w-full h-auto select-none" role="img" aria-label="Drawing board with glass prism, pins and protractor"
+          onPointerMove={e => { if (aiming) aimAt(toSvg(e.clientX, e.clientY)); }}
+          onPointerUp={() => setAiming(false)}>
+          <LabDefs />
+          <LabWall width={W} height={H} />
+          <LabTable y={BOARD.y + BOARD.h + 4} width={W} height={H - BOARD.y - BOARD.h - 4} />
 
-      <div className="flex-1 flex flex-col items-center justify-center relative bg-slate-900/60 border border-slate-800 rounded-2xl p-3 overflow-hidden shadow-2xl">
-        <div className="w-full max-w-5xl aspect-[960/480] relative rounded-xl overflow-hidden ring-1 ring-white/10 shadow-2xl bg-white">
-          <canvas ref={canvasRef} width={960} height={480} style={{ width: '100%', height: '100%', touchAction: 'none' }} className="block select-none" onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerLeave={handlePointerUp} />
-        </div>
-        <div className="w-full max-w-5xl mt-2 px-2 flex justify-between items-center text-xs text-slate-400">
-          <span>💡 Drag vertically anywhere on the canvas to change the angle of incidence.</span>
-          <button onClick={() => { simState.current.showDispersion = !simState.current.showDispersion; syncUI(); }} className="flex items-center gap-1 text-sky-400 hover:text-sky-300 transition-colors">
-            <Sparkles size={14} /> {uiState.showDispersion ? 'Single Ray' : 'Show Dispersion (VIBGYOR)'}
-          </button>
-        </div>
-      </div>
-
-      <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-5 flex flex-col gap-3">
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-lg flex flex-col gap-3">
-            <div className="flex justify-between items-center">
-              <span className="text-xs uppercase tracking-wider text-slate-400 font-bold">Angle of Incidence (i)</span>
-              <span className="font-mono text-xs font-bold text-sky-400">{uiState.incidentAngle.toFixed(0)}°</span>
-            </div>
-            <input type="range" min="20" max="80" step="1" value={uiState.incidentAngle} onChange={ev => { simState.current.incidentAngle = parseFloat(ev.target.value); syncUI(); }} className="w-full h-2 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-sky-500" />
-            <div className="grid grid-cols-2 gap-2 mt-1">
-              <button onClick={() => { simState.current.incidentAngle = 48.6; syncUI(); }} className="py-1.5 rounded-xl bg-emerald-950/40 hover:bg-emerald-950/60 border border-emerald-500/40 text-xs text-emerald-300 font-bold">Set to D_min (≈49°)</button>
-              <button onClick={() => { simState.current.incidentAngle = 45; simState.current.showDispersion = false; syncUI(); }} className="py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-300 flex items-center justify-center gap-1"><RotateCcw size={13} /> Reset</button>
-            </div>
-          </div>
-
-          <div className="bg-[#111827] border border-sky-500/30 rounded-2xl p-4 shadow-xl">
-            <h3 className="text-xs uppercase tracking-wider text-sky-400 font-bold mb-3">📐 Live Refraction Readings</h3>
-            <div className="grid grid-cols-3 gap-2 text-center">
-              {[{ l: 'i (incid.)', v: `${uiState.incidentAngle.toFixed(0)}°`, c: 'text-amber-300' },
-                { l: 'r₁ (refr. 1)', v: `${uiState.r1}°`, c: 'text-sky-300' },
-                { l: 'r₂ (refr. 2)', v: `${uiState.r2}°`, c: 'text-cyan-300' },
-                { l: 'e (emerg.)', v: `${uiState.e}°`, c: 'text-rose-300' },
-                { l: 'δ (deviat.)', v: uiState.isTIR ? 'TIR' : `${uiState.delta}°`, c: 'text-emerald-300' },
-                { l: 'D_min', v: `${uiState.minDeviation}°`, c: 'text-sky-200' }].map((item, idx) => (
-                <div key={idx} className="bg-slate-900/90 border border-slate-800 rounded-xl p-2">
-                  <span className="text-[10px] text-slate-400 block mb-0.5">{item.l}</span>
-                  <span className={`text-sm font-mono font-bold ${item.c}`}>{item.v}</span>
-                </div>
+          {/* Traced outline of where the prism stands (always on the sheet) */}
+          {kit.placed.board && (
+            <g>
+              <rect x={BOARD.x} y={BOARD.y} width={BOARD.w} height={BOARD.h} rx={4} fill="#C8A27A" filter="url(#lk-shadow)" />
+              <rect x={BOARD.x + 12} y={BOARD.y + 10} width={BOARD.w - 24} height={BOARD.h - 20} fill="#FFFFFF" stroke="#E2E8F0" />
+              {[[BOARD.x + 18, BOARD.y + 16], [BOARD.x + BOARD.w - 18, BOARD.y + 16], [BOARD.x + 18, BOARD.y + BOARD.h - 16], [BOARD.x + BOARD.w - 18, BOARD.y + BOARD.h - 16]].map(([x, y]) => (
+                <circle key={`${x}-${y}`} cx={x} cy={y} r={3} fill="#94A3B8" />
               ))}
-            </div>
-          </div>
-        </div>
+              <path d={`M${PA.x} ${PA.y} L${PB.x} ${PB.y} L${PC.x} ${PC.y}Z`} fill="none" stroke="#64748B" strokeWidth={0.9} strokeDasharray="3 3" />
+              <text x={BOARD.x + 22} y={BOARD.y + 30} fontSize={10.5} fontWeight={600} fill={LAB_COLORS.muted}>White sheet pinned to the drawing board · prism angle A = {A_DEG}°</text>
+            </g>
+          )}
 
-        <div className="lg:col-span-7 flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <div className="flex gap-2 text-xs">
-              <button onClick={() => setActiveTab('graph')} className={`px-3 py-1 rounded-lg font-semibold transition-all ${activeTab === 'graph' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200'}`}>i–δ Graph</button>
-              <button onClick={() => setActiveTab('table')} className={`px-3 py-1 rounded-lg font-semibold transition-all ${activeTab === 'table' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200'}`}>Observations ({readings.length})</button>
-              <button onClick={() => setActiveTab('theory')} className={`px-3 py-1 rounded-lg font-semibold transition-all ${activeTab === 'theory' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200'}`}>Theory</button>
-            </div>
-            <div className="flex gap-2">
-              <button onClick={addReading} disabled={uiState.isTIR || readings.length >= 8} className="py-1 px-3 bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold rounded-lg flex items-center gap-1 disabled:opacity-40 shadow-md shadow-sky-500/20"><Plus size={14} /> Record ({readings.length}/8)</button>
-              <button onClick={() => setReadings([])} disabled={readings.length === 0} className="py-1 px-2 bg-slate-800 hover:bg-rose-950/40 text-slate-400 hover:text-rose-300 rounded-lg text-xs border border-slate-700 disabled:opacity-30"><Trash2 size={13} /></button>
-            </div>
-          </div>
+          {kit.placed.prism && (
+            <g>
+              <path d={`M${PA.x} ${PA.y} L${PB.x} ${PB.y} L${PC.x} ${PC.y}Z`} fill="#E0F2FE" fillOpacity={0.55} stroke="#334E68" strokeWidth={1.6} />
+              <path d={`M${PA.x} ${PA.y + 14} L${PA.x - 6} ${PA.y + 26}`} stroke="#FFFFFF" strokeWidth={2} opacity={0.7} />
+              <text x={PA.x} y={PA.y - 8} textAnchor="middle" fontSize={11} fontWeight={700} fill={LAB_COLORS.navy}>A</text>
+              <text x={PB.x - 12} y={PB.y + 14} fontSize={11} fontWeight={700} fill={LAB_COLORS.navy}>B</text>
+              <text x={PC.x + 4} y={PC.y + 14} fontSize={11} fontWeight={700} fill={LAB_COLORS.navy}>C</text>
+            </g>
+          )}
+          {kit.placed.pins && (
+            <g>
+              <rect x={CUSHION.x} y={CUSHION.y + 22} width={CUSHION.w} height={24} rx={10} fill="#B91C1C" />
+              <text x={CUSHION.x + CUSHION.w / 2} y={CUSHION.y + 60} textAnchor="middle" fontSize={9} fill={LAB_COLORS.muted}>pin cushion</text>
+            </g>
+          )}
 
-          <div className="bg-[#111827] border border-slate-800 rounded-2xl p-4 shadow-lg flex-1">
-            {activeTab === 'graph' ? (
-              <div className="w-full h-52 bg-slate-900/90 rounded-xl border border-slate-800 p-2 relative">
-                <svg className="w-full h-full overflow-visible" viewBox="0 0 400 190">
-                  {[50, 100, 150].map(y => (<line key={y} x1="50" y1={y} x2="380" y2={y} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" />))}
-                  {[110, 170, 230, 290, 350].map(x => (<line key={x} x1={x} y1="20" x2={x} y2="170" stroke="rgba(255,255,255,0.06)" strokeDasharray="3 3" />))}
-                  <line x1="50" y1="170" x2="380" y2="170" stroke="#94A3B8" strokeWidth="1.5" />
-                  <line x1="50" y1="20" x2="50" y2="170" stroke="#94A3B8" strokeWidth="1.5" />
-                  <text x="380" y="185" fill="#94A3B8" fontSize="9" textAnchor="end" fontFamily="JetBrains Mono">i (°) →</text>
-                  <text x="40" y="20" fill="#94A3B8" fontSize="9" textAnchor="end" fontFamily="JetBrains Mono">δ ↑</text>
+          {ready && (
+            <g>
+              {/* Normal at P_IN and the protractor on it */}
+              {line(add(P_IN, mul(N1o, 120)), sub(P_IN, mul(N1o, 40)), { stroke: '#94A3B8', strokeDasharray: '4 4' })}
+              {phase === 'incident' && <Protractor c={P_IN} n={N1o} r={100} flip />}
 
-                  {/* Theoretical i-δ curve */}
-                  <path d={(() => {
-                    let d = '';
-                    for (let i = 25; i <= 75; i += 1) {
-                      const res = computeRefraction(i);
-                      if (res.isTIR) continue;
-                      const px = 50 + ((i - 20) / 60) * 330;
-                      const py = 170 - (res.delta / 60) * 150;
-                      d += (d === '' ? 'M' : 'L') + `${px},${py}`;
-                    }
-                    return d;
-                  })()} fill="none" stroke="rgba(14,165,233,0.4)" strokeWidth="2" />
+              {/* Incident ray (pencil) */}
+              {line(handle, P_IN, { stroke: phase === 'incident' ? '#64748B' : '#334155', strokeWidth: phase === 'incident' ? 1.2 : 1.6, strokeDasharray: phase === 'incident' ? '6 3' : undefined })}
+              {phase === 'incident' && (
+                <g role="slider" tabIndex={0} aria-label={`Incident ray, angle of incidence ${i} degrees`} aria-valuenow={i} aria-valuemin={20} aria-valuemax={85}
+                  className="lab-draggable" style={{ cursor: 'grab', touchAction: 'none', outline: 'none' }}
+                  onPointerDown={e => { e.stopPropagation(); setAiming(true); }}
+                  onKeyDown={e => {
+                    if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); setI(v => clamp(v + 1, 20, 85)); }
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); setI(v => clamp(v - 1, 20, 85)); }
+                  }}>
+                  <circle cx={handle.x} cy={handle.y} r={16} fill={PHYS} opacity={0.12} />
+                  <circle cx={handle.x} cy={handle.y} r={6} fill="#FFFFFF" stroke={PHYS} strokeWidth={2} />
+                  <text x={handle.x + 10} y={handle.y - 8} fontSize={10} fontWeight={700} fill={PHYS}>drag</text>
+                </g>
+              )}
 
-                  {/* Min deviation line */}
-                  <line x1="50" y1={170 - (uiState.minDeviation / 60) * 150} x2="380" y2={170 - (uiState.minDeviation / 60) * 150} stroke="rgba(16,185,129,0.4)" strokeWidth="1" strokeDasharray="4 2" />
-                  <text x="385" y={170 - (uiState.minDeviation / 60) * 150 + 3} fill="#10B981" fontSize="8" fontFamily="JetBrains Mono">D_min</text>
+              {/* Light path (shown once the pins prove it) */}
+              {phase === 'read' && student && (
+                <g>
+                  {line(P_IN, student.Es, { stroke: '#334155', strokeWidth: 1.4 })}
+                  {line(add(student.Es, mul(N2o, 110)), sub(student.Es, mul(N2o, 40)), { stroke: '#94A3B8', strokeDasharray: '4 4' })}
+                  <Protractor c={student.Es} n={N2o} r={62} flip={false} />
+                  {line(student.Es, add(student.Es, mul(student.v, 270)), { stroke: '#334155', strokeWidth: 1.6 })}
+                  {student.O && (
+                    <g>
+                      {line(P_IN, add(student.O, mul(dIn, 90)), { stroke: '#F59E0B', strokeDasharray: '5 4' })}
+                      {line(student.Es, student.O, { stroke: '#F59E0B', strokeDasharray: '5 4' })}
+                      <path d={`M${add(student.O, mul(dIn, 40)).x} ${add(student.O, mul(dIn, 40)).y} A40 40 0 0 1 ${add(student.O, mul(student.v, 40)).x} ${add(student.O, mul(student.v, 40)).y}`}
+                        fill="none" stroke={LAB_COLORS.emerald} strokeWidth={2} />
+                      <text x={add(student.O, mul(norm(add(dIn, student.v)), 54)).x} y={add(student.O, mul(norm(add(dIn, student.v)), 54)).y} fontSize={12} fontWeight={700} fill={LAB_COLORS.emerald}>δ</text>
+                      <circle cx={student.O.x} cy={student.O.y} r={2.5} fill={LAB_COLORS.emerald} />
+                      <text x={student.O.x + 6} y={student.O.y - 6} fontSize={10} fontWeight={700} fill={LAB_COLORS.emerald}>O</text>
+                    </g>
+                  )}
+                  <text x={student.Es.x + 6} y={student.Es.y + 14} fontSize={10} fontWeight={700} fill={LAB_COLORS.navy}>E</text>
+                </g>
+              )}
 
-                  {readings.map((r, idx) => {
-                    const px = 50 + ((r.i - 20) / 60) * 330;
-                    const py = 170 - (r.delta / 60) * 150;
-                    return <circle key={idx} cx={px} cy={py} r="4.5" fill="#0EA5E9" stroke="#FFF" strokeWidth="1.5" />;
-                  })}
-                </svg>
+              {/* White light: dispersion fan through the prism */}
+              {white && phase !== 'incident' && SPECTRUM.map(s => {
+                const t = trace(i, s.n);
+                if (!t || !t.out) return null;
+                return (
+                  <g key={s.name} opacity={0.85}>
+                    {line(P_IN, t.E, { stroke: s.color, strokeWidth: 1 })}
+                    {line(t.E, add(t.E, mul(t.out, 230)), { stroke: s.color, strokeWidth: 1.6 })}
+                  </g>
+                );
+              })}
+
+              {/* Pins */}
+              {(['p1', 'p2', 'p3', 'p4'] as PinId[]).map(id => {
+                const isIn = id === 'p1' || id === 'p2';
+                const usable = isIn ? phase === 'pinsIn' : phase === 'look';
+                const at = pins[id] ?? HOME[id];
+                if (!pins[id] && !usable) return <g key={id} opacity={0.55}><circle cx={at.x} cy={at.y - 14} r={5} fill={isIn ? LAB_COLORS.red : PHYS} /><line x1={at.x} x2={at.x} y1={at.y} y2={at.y - 12} stroke="#64748B" /></g>;
+                return (
+                  <MapPin key={id} svgRef={svgRef} at={at} color={isIn ? LAB_COLORS.red : PHYS} name={PIN_NAME[id]}
+                    label={`Pin ${PIN_NAME[id]}`} disabled={!usable}
+                    onDrop={p => dropPin(id, p)}
+                    onNudge={isIn ? undefined : (dir, big) => nudge(id as 'p3' | 'p4', dir, big)} />
+                );
+              })}
+              <circle cx={P_IN.x} cy={P_IN.y} r={2.5} fill={LAB_COLORS.navy} />
+            </g>
+          )}
+
+          {kit.placed.protractor && !ready && (
+            <path d="M650 110 A60 60 0 0 1 770 110 Z" fill="#DBEAFE" stroke={PHYS} />
+          )}
+          {ready && phase !== 'incident' && phase !== 'read' && (
+            <path d="M650 110 A60 60 0 0 1 770 110 Z" fill="#DBEAFE" fillOpacity={0.7} stroke={PHYS} />
+          )}
+
+          <AssemblyLayer svgRef={svgRef} items={ITEMS} placed={kit.placed} onPlace={kit.place} onMessage={setMsg} shelf={SHELF} />
+        </svg>
+      }
+      side={
+        <>
+          {!ready && <SetupChecklist items={ITEMS} placed={kit.placed} />}
+          {ready && (
+            <Panel title={phase === 'read' ? 'Protractor readings (magnified)' : 'Protractor at face AB (magnified)'} icon={<Ruler size={14} />}>
+              {phase === 'read' && student ? (
+                <div className="flex flex-col gap-2">
+                  <AngleStrip value={student.e} title="At E: emergent ray from the normal → e" />
+                  <AngleStrip value={student.d} title="At O: produced incident ray to emergent ray → δ" color={LAB_COLORS.emerald} />
+                  <div className="grid grid-cols-2 gap-2">
+                    <NumField label="e (°)" value={eText} onChange={setEText} />
+                    <NumField label="δ (°)" value={dText} onChange={setDText} />
+                  </div>
+                  <LabButton variant="primary" onClick={record}>Record reading</LabButton>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  <AngleStrip value={i} title="Incident ray from the normal → i" />
+                  <LabButton variant="primary" disabled={phase !== 'incident'} onClick={drawIncident}>Draw incident ray</LabButton>
+                </div>
+              )}
+            </Panel>
+          )}
+          {ready && phase !== 'incident' && (
+            <Panel title="Sight view through face AC" icon={<Eye size={14} />}>
+              <SightView active={phase === 'look' || phase === 'read'} p3={o3} p4={o4} tol={ALIGN_TOL} />
+              {phase === 'look' && (
+                <div className="grid grid-cols-2 gap-2 mt-2">
+                  {(['p3', 'p4'] as const).map(id => (
+                    <div key={id} className="flex items-center gap-1">
+                      <span className="text-xs font-semibold w-7">{PIN_NAME[id]}</span>
+                      <LabButton disabled={!pins[id]} onClick={() => nudge(id, -1, false)} aria-label={`Move ${id} left`}>◀</LabButton>
+                      <LabButton disabled={!pins[id]} onClick={() => nudge(id, 1, false)} aria-label={`Move ${id} right`}>▶</LabButton>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {phase === 'look' && <LabButton variant="primary" className="w-full mt-2" disabled={!pins.p3 || !pins.p4} onClick={drawEmergent}>Draw emergent ray</LabButton>}
+            </Panel>
+          )}
+          {ready && (
+            <Panel>
+              <ReadoutGrid>
+                <Readout label="Prism angle A" value={A_DEG} unit="°" />
+                <Readout label="Readings" value={`${readings.length}/${MIN_READINGS}`} tone={done ? 'good' : 'default'} />
+              </ReadoutGrid>
+              <div className="flex flex-col gap-2 mt-3">
+                {phase !== 'incident' && <LabButton variant="ghost" onClick={() => newSheet()}>New sheet (change i)</LabButton>}
+                <LabButton active={white} onClick={() => setWhite(w => !w)}>{white ? 'Back to sodium light' : 'Try white light (dispersion)'}</LabButton>
               </div>
-            ) : activeTab === 'table' ? (
-              <div className="overflow-x-auto">
-                <table className="w-full text-[11px] text-left">
-                  <thead className="bg-slate-900/90 text-slate-400 border-b border-slate-800">
-                    <tr><th className="py-1.5 px-2">#</th><th className="py-1.5 px-2 font-mono">i (°)</th><th className="py-1.5 px-2 font-mono">r₁ (°)</th><th className="py-1.5 px-2 font-mono">r₂ (°)</th><th className="py-1.5 px-2 font-mono">e (°)</th><th className="py-1.5 px-2 font-mono">δ (°)</th></tr>
-                  </thead>
-                  <tbody>
-                    {readings.length === 0 ? (<tr><td colSpan={6} className="text-center py-4 text-slate-500">No readings yet.</td></tr>) :
-                      readings.map(r => (<tr key={r.srNo} className="border-b border-slate-800/60 hover:bg-slate-800/40">
-                        <td className="py-1 px-2 text-slate-400">{r.srNo}</td>
-                        <td className="py-1 px-2 font-mono text-amber-300">{r.i}°</td>
-                        <td className="py-1 px-2 font-mono">{r.r1}°</td>
-                        <td className="py-1 px-2 font-mono">{r.r2}°</td>
-                        <td className="py-1 px-2 font-mono text-rose-300">{r.e}°</td>
-                        <td className="py-1 px-2 font-mono text-emerald-400 font-bold">{r.delta}°</td>
-                      </tr>))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <div className="p-2.5 bg-slate-900/80 rounded-xl border border-slate-800 font-mono text-xs text-slate-300">
-                <div className="text-sky-400 font-bold mb-1">🔬 Prism Refraction:</div>
-                <div>• Snell's Law: n₁ sin i = n₂ sin r₁</div>
-                <div>• Prism Relation: r₁ + r₂ = A (prism angle)</div>
-                <div>• Deviation: δ = i + e − A</div>
-                <div>• Minimum Deviation: D_m when i = e (symmetric passage)</div>
-                <div>• Refractive Index: n = sin((A + D_m)/2) / sin(A/2)</div>
-              </div>
-            )}
+            </Panel>
+          )}
+          {msg && <p className="text-sm px-1" style={{ color: LAB_COLORS.muted }}>{msg}</p>}
+        </>
+      }
+      bottom={
+        <>
+          {done && (
+            <ResultBanner title={`Dₘ = ${Dm.toFixed(1)}°  →  n = ${nCalc.toFixed(3)}`}>
+              <p>{useFit ? 'From the bottom of the parabola fitted to your i–δ points' : 'From your smallest recorded deviation'}, Dₘ = {Dm.toFixed(1)}°
+                {vertexI !== null && useFit && <> at i ≈ {vertexI.toFixed(1)}°</>}. n = sin((A + Dₘ)/2) / sin(A/2) = sin({((A_DEG + Dm) / 2).toFixed(1)}°) / sin 30° = <b>{nCalc.toFixed(3)}</b>.</p>
+              <p>Accepted n (crown glass, sodium light) = {N_GLASS} (Dₘ = {trueDm(N_GLASS).toFixed(1)}°) → error {((Math.abs(nCalc - N_GLASS) / N_GLASS) * 100).toFixed(2)} %. At minimum deviation i = e and the ray inside the prism runs parallel to the base BC.</p>
+            </ResultBanner>
+          )}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div className="lg:col-span-2">
+              <ObservationTable columns={['S.No.', 'Angle of incidence i (°)', 'Angle of emergence e (°)', 'Angle of deviation δ (°)', 'i + e − A (°)']}
+                rows={readings.map((r, k) => [k + 1, r.i, r.e.toFixed(1), r.d.toFixed(1), (r.i + r.e - A_DEG).toFixed(1)])} onClear={() => setReadings([])}
+                emptyText="Trace a ray, read e and δ, and record it here." />
+            </div>
+            <Panel title="i – δ curve" icon={<LineChart size={14} />}>
+              <DeviationGraph readings={readings} q={q} />
+            </Panel>
           </div>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    />
   );
-}
+};
+
+export default PrismLab;
