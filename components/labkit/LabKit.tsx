@@ -71,7 +71,7 @@ export const LabShell: React.FC<LabShellProps> = ({
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
       <section
         aria-label="Virtual lab bench"
-        className={`${side ? 'lg:col-span-8' : 'lg:col-span-12'} rounded-2xl overflow-hidden relative`}
+        className={`${side ? 'lg:col-span-8' : 'lg:col-span-12'} rounded-2xl overflow-hidden relative self-start`}
         style={{
           background: 'linear-gradient(180deg,#FFFFFF 0%,#F4F8FB 100%)',
           border: `1px solid ${LAB_COLORS.line}`,
@@ -119,7 +119,7 @@ export const Hint: React.FC<{ children: React.ReactNode; accent?: string }> = ({
   <div
     role="status"
     aria-live="polite"
-    className="flex items-start gap-2 rounded-xl px-3 py-2 text-sm"
+    className="flex items-start gap-2 rounded-xl px-3 py-2 text-sm min-h-[3.25rem]"
     style={{ background: `${accent}10`, border: `1px solid ${accent}33`, color: LAB_COLORS.navy }}
   >
     <Lightbulb size={16} className="mt-0.5 shrink-0" style={{ color: accent }} />
